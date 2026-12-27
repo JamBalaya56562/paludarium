@@ -2530,3 +2530,186 @@ fn a_shut_way_to_a_proc_mount_comes_before_what_is_there() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// A walk that goes up out of a mount of the kernel's files, from a descriptor
+/// or the working directory there, asks what the plain path to the file asks.
+#[test]
+fn a_walk_up_out_of_a_mount_asks_for_each_directory_and_the_file() {
+    const HERE: u64 = (-100i64) as u64;
+    let mut wrong = Vec::new();
+    for (source, folder, up) in [
+        ("proc", "/tmp/x/m", ".."),
+        ("proc", "/tmp/x/m/sys/kernel", "../../.."),
+        ("/proc", "/tmp/x/m", ".."),
+        ("/proc", "/tmp/x/m/sys/kernel", "../../.."),
+        ("/proc/sys", "/tmp/x/m/kernel", "../.."),
+        ("/proc/self/fd", "/tmp/x/m", ".."),
+        ("/proc", "/tmp/x/m", "sys/kernel/../../.."),
+        ("/dev", "/tmp/x/m", ".."),
+        ("/dev/pts", "/tmp/x/m", ".."),
+        ("", "/proc", "../tmp/x"),
+        ("", "/proc/sys/kernel", "../../../tmp/x"),
+        ("", "/dev", "../tmp/x"),
+        ("", "/dev/pts", "../../tmp/x"),
+    ] {
+        for by_cwd in [false, true] {
+            let mut e = Env::new();
+            for (dir, mode) in [
+                ("/tmp/x", 0o755),
+                ("/tmp/x/m", 0o755),
+                ("/tmp/x/closed", 0o700),
+                ("/tmp/x/open", 0o777),
+                ("/tmp/closed", 0o700),
+            ] {
+                assert_eq!(e.on(MKDIR, dir, [mode, 0]), 0);
+                assert_eq!(e.on(CHMOD, dir, [mode, 0]), 0);
+            }
+            for (file, mode) in [
+                ("/tmp/x/closed/f", 0o666),
+                ("/tmp/x/open/f", 0o600),
+                ("/tmp/x/f", 0o600),
+                ("/tmp/x/g", 0o644),
+                ("/tmp/x/h", 0o666),
+                ("/tmp/closed/f", 0o666),
+            ] {
+                let fd = e.on(OPEN, file, [0o101, mode]);
+                assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+                assert_eq!(e.on(CHMOD, file, [mode, 0]), 0);
+            }
+            if source == "proc" {
+                let (kind, at) = (e.put(4, "proc"), e.put(5, "/tmp/x/m"));
+                assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+            } else if !source.is_empty() {
+                let (from, at) = (e.put(4, source), e.put(5, "/tmp/x/m"));
+                assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
+            }
+            let dir = if by_cwd {
+                assert_eq!(e.on(80, folder, [0, 0]), 0);
+                HERE
+            } else {
+                e.on(OPEN, folder, [0o200000, 0]) as u64
+            };
+            become_user(&mut e, 1000);
+            // openat, faccessat, fchmodat, mkdirat and unlinkat.
+            for (call, args) in [
+                (257, [0, 0]),
+                (257, [1, 0]),
+                (257, [0o1000, 0]),
+                (257, [0o101, 0o600]),
+                (269, [4, 0]),
+                (268, [0o777, 0]),
+                (258, [0o755, 0]),
+                (263, [0, 0]),
+            ] {
+                for name in [
+                    "closed/f",
+                    "closed/n",
+                    "open/f",
+                    "open/n",
+                    "f",
+                    "g",
+                    "h",
+                    "n",
+                    "../closed/f",
+                ] {
+                    let mut answer = |dir: u64, path: String| {
+                        let at = e.put(0, &path);
+                        let got = e.call(call, [dir, at, args[0], args[1], 0]);
+                        if call == 257 && got >= 0 {
+                            assert_eq!(e.call(CLOSE, [got as u64, 0, 0, 0, 0]), 0);
+                        }
+                        // What it made is made again.
+                        if got >= 0 && name.ends_with('n') {
+                            e.call(263, [dir, at, 0, 0, 0]);
+                            e.call(263, [dir, at, 0x200, 0, 0]);
+                        }
+                        got.min(0)
+                    };
+                    let up = answer(dir, format!("{up}/{name}"));
+                    let plain = answer(HERE, format!("/tmp/x/{name}"));
+                    // Removed by the first of the two.
+                    let gone = call == 263 && up == 0 && name == "open/f";
+                    if up != plain && !gone {
+                        let from = format!("{source} {folder} {by_cwd}");
+                        wrong.push(format!("{from} {call} {args:?} {name}: {up}, not {plain}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} {wrong:#?}", wrong.len());
+}
+
+/// A walk that stays in a mount of the kernel's files, or comes back to it, leaves
+/// them to the kernel, whatever status the mount has for them.
+#[test]
+fn a_walk_in_a_mount_leaves_the_kernels_files_to_it() {
+    const HERE: u64 = (-100i64) as u64;
+    const NOATIME: u64 = 0o1000000;
+    for by_cwd in [false, true] {
+        for (source, names) in [
+            ("/proc/self/fd", &[".", "3", "../m", "../m/3", "../f"][..]),
+            ("/proc", &["self/comm", "../m/self/comm", "../f"][..]),
+        ] {
+            let mut e = Env::new();
+            assert_eq!(e.on(MKDIR, "/tmp/x", [0o755, 0]), 0);
+            assert_eq!(e.on(MKDIR, "/tmp/x/m", [0o755, 0]), 0);
+            let fd = e.on(OPEN, "/tmp/x/f", [0o101, 0o644]);
+            assert_eq!(e.call(CLOSE, [fd as u64, 0, 0, 0, 0]), 0);
+            let (from, at) = (e.put(4, source), e.put(5, "/tmp/x/m"));
+            assert_eq!(e.call(MOUNT, [from, at, 0, 4096, 0]), 0);
+            assert_eq!(e.on(OPEN, "/tmp/x/f", [0, 0]), 3);
+            let dir = if by_cwd {
+                assert_eq!(e.on(80, "/tmp/x/m", [0, 0]), 0);
+                HERE
+            } else {
+                e.on(OPEN, "/tmp/x/m", [0o200000, 0]) as u64
+            };
+            assert_eq!(e.on(CHOWN, "/tmp/x/f", [1000, 1000]), 0);
+            become_user(&mut e, 1000);
+            for name in names {
+                let at = e.put(0, name);
+                let got = e.call(257, [dir, at, NOATIME, 0, 0]);
+                assert!(got >= 0, "{source} {by_cwd} {name}: {got}");
+            }
+        }
+    }
+}
+
+/// The root of a mounted `/proc` that a walk comes back to is asked for by the
+/// owner and the mode it has now, not by those it had when it was mounted.
+#[test]
+fn a_walk_back_to_a_mounted_proc_asks_for_its_present_status() {
+    const HERE: u64 = (-100i64) as u64;
+    const DIRECTORY: u64 = 0o200000;
+    const NOATIME: u64 = 0o1000000;
+    for by_cwd in [false, true] {
+        for owner in [false, true] {
+            for name in ["../m", "../m/."] {
+                let mut e = Env::new();
+                assert_eq!(e.on(MKDIR, "/tmp/x", [0o755, 0]), 0);
+                assert_eq!(e.on(MKDIR, "/tmp/x/m", [0o755, 0]), 0);
+                let (kind, proc, at) = (e.put(3, "proc"), e.put(4, "/proc"), e.put(5, "/tmp/x/m"));
+                if owner {
+                    assert_eq!(e.call(MOUNT, [kind, at, kind, 0, 0]), 0);
+                    assert_eq!(e.on(CHOWN, "/tmp/x/m", [1000, 1000]), 0);
+                } else {
+                    assert_eq!(e.on(CHMOD, "/proc", [0o700, 0]), 0);
+                    assert_eq!(e.call(MOUNT, [proc, at, 0, 4096, 0]), 0);
+                    assert_eq!(e.on(CHMOD, "/proc", [0o555, 0]), 0);
+                }
+                let dir = if by_cwd {
+                    assert_eq!(e.on(80, "/tmp/x/m", [0, 0]), 0);
+                    HERE
+                } else {
+                    e.on(OPEN, "/tmp/x/m", [DIRECTORY, 0]) as u64
+                };
+                become_user(&mut e, 1000);
+                let path = e.put(0, name);
+                let flags = DIRECTORY | if owner { NOATIME } else { 0 };
+                let got = e.call(257, [dir, path, flags, 0, 0]);
+                assert!(got >= 0, "{by_cwd} {owner} {name}: {got}");
+            }
+        }
+    }
+}
