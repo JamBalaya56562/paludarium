@@ -2462,6 +2462,8 @@ fn wait_ready(
         // so no change is lost.
         let ticket = c.files.readiness.token.value();
         crate::signalfd::waiting(c);
+        let looked_first = first;
+        let look = crate::made_events::Holding::part();
         now.clear();
         let keyed = match keys(c, &mut now) {
             Err(e) if first => return Err(e),
@@ -2495,6 +2497,8 @@ fn wait_ready(
             asleep = keyed;
             std::mem::swap(&mut before, &mut now);
         }
+        // The wait is on the files of the first look.
+        look.end(looked_first);
         crate::events::wait(c, ticket, deadline)?;
     }
 }
@@ -2774,6 +2778,8 @@ fn select(
             *last &= (1u64 << (n % 64)) - 1;
         }
     }
+    // This look keeps none of the files.
+    let look = crate::made_events::Holding::part();
     for fd in 0..n {
         let bit = 1u64 << (fd % 64);
         if wanted.iter().any(|set| set[(fd / 64) as usize] & bit != 0)
@@ -2782,6 +2788,7 @@ fn select(
             return Err(Errno::EBADF);
         }
     }
+    drop(look);
     let mut found = [vec![0u64; words], vec![0u64; words], vec![0u64; words]];
     let keys = |c: &mut Context<'_>, keys: &mut Vec<Watched>| {
         for fd in 0..n {

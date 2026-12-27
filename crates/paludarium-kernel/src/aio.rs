@@ -250,10 +250,9 @@ struct Poll {
     /// The `iocb`'s address and its `aio_data`, which the event gives back.
     obj: u64,
     data: u64,
-    file: Arc<dyn FileHandle>,
-    /// The keyrings of the credentials that opened the file, which it keeps
-    /// with it (`f_cred`).
-    _opener: Option<crate::keys::Keyrings>,
+    /// Its open file, whole: with it go what tells of the file's close, the
+    /// mount it keeps in use and the keyrings of its opener (`f_cred`).
+    open: Box<crate::files::Descriptor>,
     /// What it waits for, `POLLERR` and `POLLHUP` always among them.
     events: u32,
     eventfd: Option<Arc<dyn FileHandle>>,
@@ -410,13 +409,13 @@ impl Ring {
             while index < state.polls.len() {
                 let poll = &state.polls[index];
                 let asleep = poll.key.is_some_and(|before| {
-                    !crate::syscalls::wake_key(&poll.file)
+                    !crate::syscalls::wake_key(&poll.open.file)
                         .is_some_and(|now| crate::syscalls::woke(poll.events, before, now))
                 });
-                let mask = if polled_by_a_worker(&poll.file) || asleep {
+                let mask = if polled_by_a_worker(&poll.open.file) || asleep {
                     0
                 } else {
-                    woken(&poll.file, polled(&poll.file).0, poll.events)
+                    woken(&poll.open.file, polled(&poll.open.file).0, poll.events)
                 };
                 if mask == 0 {
                     index += 1;
@@ -719,11 +718,7 @@ enum Started {
     /// It ran: its result, for the event.
     Done(i64),
     /// It waits for its file (`IOCB_CMD_POLL`).
-    Waiting(
-        (Arc<dyn FileHandle>, Option<crate::keys::Keyrings>),
-        u32,
-        Option<(u64, u64)>,
-    ),
+    Waiting(Box<crate::files::Descriptor>, u32, Option<(u64, u64)>),
 }
 
 /// `struct iocb`, as `io_submit` reads it.
@@ -792,12 +787,11 @@ fn submit_one(c: &mut Context<'_>, ring: &Arc<Ring>, user_iocb: u64) -> Result<(
             c.files.readiness.changed();
             Ok(())
         }
-        Ok(Started::Waiting((file, opener), events, key)) => {
+        Ok(Started::Waiting(open, events, key)) => {
             let poll = Poll {
                 obj: user_iocb,
                 data: iocb.data,
-                file,
-                _opener: opener,
+                open,
                 events,
                 eventfd,
                 key,
@@ -835,7 +829,8 @@ fn start(
     user_iocb: u64,
     eventfd: &mut Option<Arc<dyn FileHandle>>,
 ) -> Result<Started, Errno> {
-    let crate::files::Descriptor { file, opener, .. } = fget(c, iocb.fildes)?;
+    let open = fget(c, iocb.fildes)?;
+    let file = &open.file;
     if iocb.flags & FLAG_RESFD != 0 {
         let counter = fget(c, iocb.resfd)?.file;
         if !counter
@@ -850,10 +845,10 @@ fn start(
         .write(GuestAddr(user_iocb + IOCB_KEY), &0u32.to_le_bytes())
         .map_err(|_| Errno::EFAULT)?;
     match iocb.opcode {
-        CMD_PREAD => transfer(c, &file, iocb, false, false),
-        CMD_PWRITE => transfer(c, &file, iocb, true, false),
-        CMD_PREADV => transfer(c, &file, iocb, false, true),
-        CMD_PWRITEV => transfer(c, &file, iocb, true, true),
+        CMD_PREAD => transfer(c, file, iocb, false, false),
+        CMD_PWRITE => transfer(c, file, iocb, true, false),
+        CMD_PREADV => transfer(c, file, iocb, false, true),
+        CMD_PWRITEV => transfer(c, file, iocb, true, true),
         CMD_FSYNC | CMD_FDSYNC => {
             if iocb.buf != 0 || iocb.offset != 0 || iocb.nbytes != 0 || iocb.rw_flags != 0 {
                 return Err(Errno::EINVAL);
@@ -876,15 +871,15 @@ fn start(
                 return Err(Errno::EINVAL);
             }
             let events = iocb.buf as u32 | POLLERR | POLLHUP;
-            let key = crate::syscalls::wake_key(&file);
-            let (mask, queues) = polled(&file);
+            let key = crate::syscalls::wake_key(file);
+            let (mask, queues) = polled(file);
             let mask = mask & events;
             // A file whose poll adds no waiter, or more than one, is
             // `EINVAL` unless it is ready (`aio_poll_queue_proc`).
             if mask != 0 {
                 Ok(Started::Done(i64::from(mask)))
             } else if queues == 1 {
-                Ok(Started::Waiting((file, opener), events, key))
+                Ok(Started::Waiting(Box::new(open), events, key))
             } else {
                 Err(Errno::EINVAL)
             }
