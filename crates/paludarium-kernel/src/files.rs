@@ -3373,6 +3373,20 @@ fn jumped_to(target: Vec<u8>) -> Result<Vec<u8>, Errno> {
     }
     Ok(target)
 }
+/// Whether `path` is a link of a process that leads to a file of whatever
+/// file system by no descriptor: `cwd`, `root` or one of `map_files`.
+fn leads_elsewhere(c: &Context<'_>, path: &[u8]) -> bool {
+    use crate::proc::{OwnEntry, TaskEntry};
+    match own_entry(c, path) {
+        Some(entry) => matches!(entry, OwnEntry::Cwd | OwnEntry::Root),
+        None => task_path(c, path).is_some_and(|path| {
+            matches!(
+                path.entry,
+                TaskEntry::Cwd | TaskEntry::Root | TaskEntry::MappedFile(..)
+            )
+        }),
+    }
+}
 /// The directory magic link `path` leads to, for [`through_magic_links`],
 /// or `None` when `path` is not one.
 fn magic_link_directory(c: &Context<'_>, path: &[u8]) -> Option<Result<Vec<u8>, Errno>> {
@@ -4002,7 +4016,11 @@ fn change_generated_file(
     paludarium_vfs::normalize_path(p)?;
     // A slash after a link's name goes on to the directory it leads to.
     let follow = follow || p.ends_with(b"/");
-    let (stat, ..) = generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?;
+    // An open file tells whose it is, of the namespaces it was opened in.
+    let stat = match opened {
+        Some(d) => descriptor_stat(c, d)?,
+        None => generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?.0,
+    };
     let creds = &c.process.credentials;
     let want_write = || match opened {
         Some(d) => crate::permissions::want_write_opened(c.files, d),
@@ -4095,10 +4113,14 @@ fn change_generated_file(
             }
         }
         Change::Times { touch, set, mtime } => {
-            crate::permissions::times(creds, &stat, touch, set)?;
+            kernels_times(c, &target, opened, &stat, (touch, set))?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
-            } else if crate::proc_nodes::times_kept(&target, !follow) {
+            } else if opened
+                .and_then(|d| crate::sysctl::opened_gone(&*d.file))
+                .map_or(sysctl || !target.starts_with(b"/proc/sys/"), |gone| !gone)
+                && crate::proc_nodes::times_kept(&target, !follow)
+            {
                 keep(crate::proc_nodes::Changed {
                     mtime_ns: mtime,
                     ..Default::default()
@@ -5316,54 +5338,146 @@ fn descriptor_statfs(c: &Context<'_>, d: &Descriptor) -> Result<paludarium_host:
     if let Some((Some(stats), _)) = on_mount {
         return Ok(stats);
     }
-    if is_namespace(d) {
-        return Ok(pseudo_fs(NSFS_MAGIC));
-    }
-    if in_proc(&d.path) {
-        return Ok(pseudo_fs(PROC_SUPER_MAGIC));
-    }
-    if is_terminal(c, d) {
-        return Ok(pseudo_fs(DEVPTS_SUPER_MAGIC));
-    }
-    if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
-        return Ok(pseudo_fs(MQUEUE_MAGIC));
-    }
-    if let Some(entry) = crate::devices::entry(&d.path) {
-        return device_statfs(c, entry);
-    }
-    let memfd = d
-        .file
-        .as_any()
-        .and_then(|v| v.downcast_ref::<crate::memfd::Memfd>());
-    if memfd.is_some_and(crate::memfd::Memfd::is_secret) {
-        return Ok(pseudo_fs(crate::memfd::SECRETMEM_MAGIC));
-    }
-    // hugetlbfs's internal mount has no size limit, so its `statfs` gives
-    // no counts, and the huge page as its block.
-    if memfd.is_some_and(crate::memfd::Memfd::is_huge) {
-        return Ok(paludarium_host::FsStats {
+    match own_file_system(c, d, on_mount.is_some(), d.file.stat()?.mode) {
+        // hugetlbfs's internal mount has no size limit, so its `statfs`
+        // gives no counts, and the huge page as its block.
+        Some(crate::memfd::HUGETLBFS_MAGIC) => Ok(paludarium_host::FsStats {
             block_size: crate::hugetlb::HUGE_PAGE,
             ..pseudo_fs(crate::memfd::HUGETLBFS_MAGIC)
+        }),
+        Some(kind) => Ok(pseudo_fs(kind)),
+        None => match crate::devices::entry(&d.path) {
+            Some(entry) => device_statfs(c, entry),
+            None => unheld_statfs(c, d),
+        },
+    }
+}
+/// [`own_file_system`] of the kernel's file at `path`.
+fn own_file_system_at(path: &[u8]) -> Option<u64> {
+    use crate::devices::Entry;
+    match crate::devices::entry(path) {
+        Some(Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true }) => {
+            Some(DEVPTS_SUPER_MAGIC)
+        }
+        Some(Entry::Mqueue | Entry::Queue) => Some(MQUEUE_MAGIC),
+        Some(_) => None,
+        // A namespace's file too, whose nsfs has no attributes either.
+        None => Some(PROC_SUPER_MAGIC),
+    }
+}
+/// Whether the caller may use the file at `path`, which `stat` describes,
+/// in the ways of `mask`: a setting of `/proc/sys` by its own rule
+/// (`proc_sys_permission`), `opened` as it was opened and `ENOENT` for one
+/// that is gone, a process's own `fd` that is `opened` always
+/// (`proc_fd_permission`: that of the task it was opened for, whose number
+/// another may have by now, which a path alone does not tell), and any other
+/// by its mode.
+fn kernels_permission(
+    c: &Context<'_>,
+    path: &[u8],
+    opened: Option<&Descriptor>,
+    stat: &FileStat,
+    mask: u32,
+) -> Result<(), Errno> {
+    let creds = &c.process.credentials;
+    let setting = opened
+        .and_then(|d| crate::sysctl::opened_permission(&d.file, creds, u64::from(mask)))
+        .or_else(|| {
+            let entry = crate::sysctl::entry(c, path)?;
+            Some(crate::sysctl::permission(c, entry, creds, u64::from(mask)))
+        });
+    if let Some(allowed) = setting {
+        return allowed;
+    }
+    let pid = c.process.pid;
+    let descriptors = crate::proc::dentry(path, pid, c.tid)
+        .is_some_and(|(.., rest)| matches!(&rest[..], b"fd" | b"map_files"));
+    let own = opened
+        .and_then(|d| d.file.as_any())
+        .and_then(crate::proc::task_inode)
+        .is_some_and(|inode| inode.is_of(pid, c.processes));
+    if descriptors && own {
+        return Ok(());
+    }
+    crate::permissions::permission(creds, stat, mask)
+}
+/// [`crate::permissions::times`] of the file `d` holds.
+fn opened_times(
+    c: &Context<'_>,
+    d: &Descriptor,
+    stat: &FileStat,
+    (touch, set): (bool, bool),
+) -> Result<(), Errno> {
+    if in_proc(&d.path) {
+        return kernels_times(c, &d.path, Some(d), stat, (touch, set));
+    }
+    crate::permissions::times(&c.process.credentials, stat, touch, set)
+}
+/// [`crate::permissions::times`] of the kernel's file at `path`, whose mode
+/// does not decide for all of them ([`kernels_permission`]).
+fn kernels_times(
+    c: &Context<'_>,
+    path: &[u8],
+    opened: Option<&Descriptor>,
+    stat: &FileStat,
+    (touch, set): (bool, bool),
+) -> Result<(), Errno> {
+    let creds = &c.process.credentials;
+    match crate::permissions::times(creds, stat, touch, set) {
+        Err(Errno::EACCES) | Ok(())
+            if touch && !crate::permissions::owner_or_capable(creds, stat) =>
+        {
+            kernels_permission(c, path, opened, stat, crate::permissions::MAY_WRITE)
+        }
+        asked => asked,
+    }
+}
+/// The type (`f_type`) of the file system of the kernel's own that the file
+/// `d` holds is on, or `None` for one of a mount and for a node of `/dev`'s
+/// devtmpfs. `mounted` says that the file knows a mount it was opened on,
+/// and `mode` is its status's.
+fn own_file_system(c: &Context<'_>, d: &Descriptor, mounted: bool, mode: u32) -> Option<u64> {
+    use crate::devices::Entry;
+    if is_namespace(d) {
+        return Some(NSFS_MAGIC);
+    }
+    if in_proc(&d.path) {
+        return Some(PROC_SUPER_MAGIC);
+    }
+    if is_terminal(c, d) {
+        return Some(DEVPTS_SUPER_MAGIC);
+    }
+    if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
+        return Some(MQUEUE_MAGIC);
+    }
+    match crate::devices::entry(&d.path) {
+        Some(Entry::Pts | Entry::Slave(_) | Entry::Ptmx { devpts: true }) => {
+            return Some(DEVPTS_SUPER_MAGIC);
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    let any = d.file.as_any();
+    if let Some(memfd) = any.and_then(|v| v.downcast_ref::<crate::memfd::Memfd>()) {
+        return Some(if memfd.is_secret() {
+            crate::memfd::SECRETMEM_MAGIC
+        } else if memfd.is_huge() {
+            crate::memfd::HUGETLBFS_MAGIC
+        } else {
+            // shmem's internal mount, which has no limit either.
+            paludarium_vfs::TMPFS_MAGIC
         });
     }
-    if d.file
-        .as_any()
-        .is_some_and(|v| v.is::<crate::processes::PidFd>())
-    {
-        return Ok(pseudo_fs(PID_FS_MAGIC));
+    if any.is_some_and(|v| v.is::<crate::processes::PidFd>()) {
+        return Some(PID_FS_MAGIC);
     }
-    // shmem's internal mount has no limit either.
-    if memfd.is_some() {
-        return Ok(pseudo_fs(paludarium_vfs::TMPFS_MAGIC));
-    }
-    let kind = match d.file.stat()?.mode & 0o170000 {
-        _ if on_mount.is_some() => None,
-        0o010000 => Some(0x5049_5045), // PIPEFS_MAGIC
-        0o140000 => Some(0x534F_434B), // SOCKFS_MAGIC
+    match mode & 0o170000 {
+        _ if mounted => None,
+        0o010000 => Some(PIPEFS_MAGIC),
+        0o140000 => Some(SOCKFS_MAGIC),
         0 => Some(ANON_INODE_FS_MAGIC),
         _ => None,
-    };
-    kind.map_or_else(|| unheld_statfs(c, d), |kind| Ok(pseudo_fs(kind)))
+    }
 }
 /// What `fstatfs` reports for the file `d` holds, of a file system its mount
 /// does not tell of, as the machine's own: what its path is on, while that is
@@ -5399,7 +5513,7 @@ fn mount_statfs_flags(
         crate::memfd::HUGETLBFS_MAGIC,
     ]
     .contains(&stats.kind)
-        || [0x5049_5045, 0x534F_434B].contains(&stats.kind);
+        || [PIPEFS_MAGIC, SOCKFS_MAGIC].contains(&stats.kind);
     if internal || !path.starts_with(b"/") {
         return 0x20;
     }
@@ -5536,6 +5650,7 @@ fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
     // (`ATTR_TIMES_SET`).
     let mut touch = true;
     let mut set = false;
+    let mut valid = true;
     let (atime, mtime) = if a[2] == 0 {
         let now = now()?;
         (Some(now), Some(now))
@@ -5555,16 +5670,75 @@ fn utimensat(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 UTIME_OMIT => None,
                 UTIME_NOW => Some(now()?),
                 0..1_000_000_000 => Some(i128::from(seconds) * 1_000_000_000 + i128::from(nanos)),
-                _ => return Err(Errno::EINVAL),
+                // Told once the file is found (`vfs_utimes`).
+                _ => {
+                    valid = false;
+                    None
+                }
             };
         }
         // Linux: "Nothing to do, we must not even check the path."
-        if times == [None, None] {
+        if valid && times == [None, None] {
             return Ok(0);
         }
         (times[0], times[1])
     };
+    if !valid {
+        times_refused(c, a)?;
+        return Err(Errno::EINVAL);
+    }
     set_times_at(c, a, atime, mtime, (touch, set))
+}
+/// What `utimensat` changes: the file of a descriptor, or the one at a path,
+/// with what the walk to it found.
+enum Timed {
+    Descriptor(Descriptor),
+    Path(Vec<u8>, crate::permissions::Found),
+}
+/// What `utimensat` with the arguments `a` changes, once its flags are ones
+/// it knows. The path is read once, as another thread may change it. A null
+/// one with a descriptor is `futimens`, which takes the descriptor as `fdget`
+/// does, as an `O_PATH` one is not; an empty one with `AT_EMPTY_PATH` takes it
+/// as a path, or the working directory for `AT_FDCWD`.
+fn timed(c: &Context<'_>, a: [u64; 6]) -> Result<Timed, Errno> {
+    if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let from_cwd = a[0] as i32 == -100;
+    if a[1] == 0 && !from_cwd {
+        if a[3] != 0 {
+            return Err(Errno::EINVAL);
+        }
+        return opened_descriptor(c, a[0]).map(Timed::Descriptor);
+    }
+    let raw = path(c, a[1])?;
+    if raw.is_empty() && a[3] & AT_EMPTY_PATH != 0 {
+        if !from_cwd {
+            return c.files.descriptor(a[0]).map(Timed::Descriptor);
+        }
+        let cwd = c.files.cwd_reached()?;
+        let stat = path_stat(c, &cwd, true)?;
+        return Ok(Timed::Path(cwd, crate::permissions::Found::of(stat)));
+    }
+    let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+    lookup_linked(c, a[0], raw, follow).map(|(path, found)| Timed::Path(path, found))
+}
+/// What `utimensat` with the arguments `a` tells of before a time that is
+/// none: its flags, and the descriptor or the file it does not find.
+fn times_refused(c: &Context<'_>, a: [u64; 6]) -> Result<(), Errno> {
+    let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
+    let p = match timed(c, a)? {
+        Timed::Descriptor(_) => return Ok(()),
+        Timed::Path(p, _) => p,
+    };
+    if follow && linked_descriptor(c, &p)?.is_some() {
+        return Ok(());
+    }
+    match reached(c, &p, false)? {
+        Some(Followed::Path { path, follow }) => path_stat(c, &path, follow).map(|_| ()),
+        Some(Followed::File(_)) => Ok(()),
+        None => path_stat(c, &p, follow).map(|_| ()),
+    }
 }
 /// Linux's `do_utimes`: the times of the file `a[1]` names from `a[0]`
 /// with the flags `a[3]`, or of descriptor `a[0]` for no path.
@@ -5575,36 +5749,19 @@ fn set_times_at(
     mtime: Option<i128>,
     (touch, set): (bool, bool),
 ) -> Result<u64, Errno> {
-    if a[3] & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(Errno::EINVAL);
-    }
-    // A null path with a descriptor is futimens.
-    let descriptor = if a[1] == 0 && a[0] as i32 != -100 {
-        if a[3] != 0 {
-            return Err(Errno::EINVAL);
-        }
-        true
-    } else {
-        a[3] & AT_EMPTY_PATH != 0 && path(c, a[1])?.is_empty()
-    };
-    if descriptor {
-        // `futimens` takes the descriptor as `fdget` does, which an `O_PATH`
-        // one is not; `AT_EMPTY_PATH` takes it as a path.
-        let d = if a[1] == 0 {
-            opened_descriptor(c, a[0])?
-        } else {
-            c.files.descriptor(a[0])?
-        };
-        if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
-            return changed;
-        }
-        crate::permissions::want_write_opened(c.files, &d)?;
-        let stat = d.file.stat()?;
-        crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
-        return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
-    }
     let follow = a[3] & AT_SYMLINK_NOFOLLOW == 0;
-    let (p, found) = looked_up_linked(c, a[0], a[1], follow)?;
+    let (p, found) = match timed(c, a)? {
+        Timed::Path(path, found) => (path, found),
+        Timed::Descriptor(d) => {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+                return changed;
+            }
+            crate::permissions::want_write_opened(c.files, &d)?;
+            let stat = d.file.stat()?;
+            opened_times(c, &d, &stat, (touch, set))?;
+            return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
+        }
+    };
     match reached_to_change(c, &p, follow, false)? {
         Some(Followed::Path { path, follow }) => {
             let change = Change::Times { touch, set, mtime };
@@ -5619,9 +5776,12 @@ fn set_times_at(
             return Ok(0);
         }
         Some(Followed::File(d)) => {
+            if let Some(changed) = change_open(c, &d, Change::Times { touch, set, mtime }) {
+                return changed;
+            }
             crate::permissions::want_write_opened(c.files, &d)?;
             let stat = d.file.stat()?;
-            crate::permissions::times(&c.process.credentials, &stat, touch, set)?;
+            opened_times(c, &d, &stat, (touch, set))?;
             return set_descriptor_times(c, &d, &stat, atime, mtime).map(|()| 0);
         }
         None => {}
@@ -5795,7 +5955,11 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
     if let Some(inode) = file.as_any().and_then(crate::proc::task_inode) {
         return inode.change_owner(uid, gid).map(|()| 0);
     }
-    file.set_owner(uid, gid)?;
+    match file.set_owner(uid, gid) {
+        // One that keeps no owner has nothing to refuse of none.
+        Err(Errno::EPERM) if uid.is_none() && gid.is_none() => {}
+        set => set?,
+    }
     if let Some(mode) = mode_after_chown(stat.mode, keeps_sgid) {
         file.set_mode(mode)?;
     }
@@ -10472,6 +10636,8 @@ const NSFS_MAGIC: u64 = 0x6e73_6673;
 /// The anonymous inodes' file system, which eventfds, epolls, timerfds,
 /// signalfds, inotify instances and the like are on.
 const ANON_INODE_FS_MAGIC: u64 = 0x0904_1934;
+const PIPEFS_MAGIC: u64 = 0x5049_5045;
+const SOCKFS_MAGIC: u64 = 0x534F_434B;
 /// [`Generated::in_proc`] of `path`.
 fn in_proc(path: &[u8]) -> bool {
     Generated::of(path).in_proc()
@@ -18522,7 +18688,8 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
 /// descriptor when only the other one is. An open file of `/proc/net` is
 /// reached through its descriptor for a new mode or owner (`inode`), as its
 /// path may name that of another network namespace by now, and so is any
-/// file of a task, whose open file has its inode, for the times too. A
+/// file of a task, whose open file has its inode, for the times too, and so is an
+/// open setting or directory of `/proc/sys`, which keeps whose it is. A
 /// symbolic link itself whose name is gone, or another file's, is reached
 /// through its descriptor too. The link of the descriptor is looked up once: the proc file
 /// system its file is in may have no `self` for the caller.
@@ -18540,14 +18707,15 @@ fn reached_to_change(
     let Some(d) = d else {
         return reached(c, p, false);
     };
-    let of_a_task = d.file.as_any().and_then(crate::proc::task_inode).is_some();
-    if of_a_task
+    enter_own(&d);
+    let any = d.file.as_any();
+    if any.and_then(crate::proc::task_inode).is_some()
+        || crate::sysctl::opened_gone(&*d.file).is_some()
         || inode
             && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
     {
         return Ok(Some(Followed::File(d)));
     }
-    enter_own(&d);
     let (target, named) = descriptor_named(c.files, d.clone())?;
     let Followed::Path { path, .. } = &target else {
         return Ok(Some(target));
