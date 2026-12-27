@@ -313,7 +313,7 @@ impl HostFs for MemFs {
         Ok(())
     }
     fn symlink(&self, target: &[u8], path: &[u8]) -> Result<(), Errno> {
-        validate(target)?;
+        validate_text(target)?;
         lock(&self.tree).insert(path, Kind::Symlink(target.to_vec()), 0o120777)?;
         Ok(())
     }
@@ -486,9 +486,12 @@ impl FileSystem for MemFs {
         t.usage.files.load(std::sync::atomic::Ordering::SeqCst) > t.nodes.len() as u64
     }
     fn kept_file(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
+        self.file_itself(path, follow)
+    }
+    fn file_itself(&self, path: &[u8], follow: bool) -> Option<KeptFile> {
         let t = lock(&self.tree);
         let node = t.node(t.resolve(path, follow).ok()?).ok()?;
-        Some(KeptFile { _node: node })
+        Some(KeptFile { node })
     }
     fn open_holding(
         &self,

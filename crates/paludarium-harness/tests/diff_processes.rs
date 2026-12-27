@@ -1002,6 +1002,7 @@ mod linux {
         fdinfo_reads => ("fdinfo-reads", "fdinfo-reads", root),
         // Gives a new process the number of one that ended.
         fdinfo_table => ("fdinfo-table", "fdinfo-table", root),
+        fifo_links => ("fifo-links", "fifo-links"),
         fsize_signal => ("fsize-signal", "fsize-signal"),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         // Only master has fsmount's FSMOUNT_NAMESPACE (0209e31659d6).
@@ -1132,6 +1133,8 @@ mod linux {
         listen_connect_tcp => ("listen-connect-tcp", "listen-connect", root, latest),
         // Makes a network namespace (CAP_SYS_ADMIN).
         listen_connect_unix => ("listen-connect-unix", "listen-connect", root),
+        // Mounts a tmpfs (CAP_SYS_ADMIN).
+        long_links => ("long-links", "long-links", root),
         // Of files that take CAP_SYS_ADMIN too, such as a BPF map.
         lseek_whence => ("lseek-whence", "lseek-whence", root),
         // Opens files that no one may write for writing (CAP_DAC_OVERRIDE).

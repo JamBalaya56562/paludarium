@@ -83,6 +83,8 @@ mod extack_tests;
 mod fanotify;
 mod fasync;
 mod fifo;
+#[cfg(test)]
+mod fifo_link_tests;
 mod files;
 mod filesystems;
 mod hugetlb;
@@ -116,6 +118,8 @@ mod futex;
 mod futex_hash;
 #[cfg(test)]
 mod link_mounts_tests;
+#[cfg(test)]
+mod long_link_tests;
 mod memfd;
 mod mempolicy;
 #[cfg(test)]
