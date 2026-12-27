@@ -6564,6 +6564,8 @@ mod kill_targets {
         assert_eq!(kill(&mut k, &mut t, &m, pid, 10), 0);
         assert_eq!(kill(&mut k, &mut t, &m, -pid, 10), 0);
         assert_eq!(kill(&mut k, &mut t, &m, -1, 10), 0);
+        // It is found, and takes none of them.
+        assert_eq!(c.group.shared_pending(), 0);
     }
 }
 mod signal_senders {
@@ -6616,6 +6618,97 @@ mod signal_senders {
             0
         );
         assert_eq!(take(&mut k, &mut t, &m), (0, ct.tid));
+    }
+    /// A pidfd of a task the caller's PID namespace does not number is
+    /// `EINVAL`, before the signal is looked at.
+    #[test]
+    fn pidfd_send_signal_asks_whether_the_namespace_numbers_the_task() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m);
+        let outer = syscall(&mut k, &mut t, &m, 434, [1, 0, 0, 0, 0, 0]);
+        // CLONE_NEWPID, and SIGCHLD.
+        syscall(&mut k, &mut t, &m, 56, [0x2000_0000 | 17, 0, 0, 0, 0, 0]);
+        let (mut c, mut ct) = k.take_child().unwrap();
+        let cm = c.take_spawn_memory().unwrap();
+        let own = syscall(&mut c, &mut ct, &cm, 434, [1, 0, 0, 0, 0, 0]);
+        let below = syscall(&mut k, &mut t, &m, 434, [u64::from(ct.tid), 0, 0, 0, 0, 0]);
+        let einval = Errno::EINVAL.to_syscall_return();
+        for (number, info) in [(0, 0), (10, 0), (65, 0), (10, 8)] {
+            let sent = [outer, number, info, 0, 0, 0];
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 424, sent), einval);
+        }
+        assert_eq!(k.group.shared_pending(), 0);
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 424, [own, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [outer, 0, 0, 0, 0, 0]), 0);
+        assert_eq!(syscall(&mut k, &mut t, &m, 424, [below, 10, 0, 0, 0, 0]), 0);
+    }
+    /// What the pidfd names is looked for as the signal is sent, so another
+    /// task that has its ID by then takes none.
+    #[test]
+    fn a_signal_by_pidfd_finds_no_later_task_of_the_id() {
+        let (mut k, mut t, m) = setup();
+        let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+        // It leads a group, so that each scope finds it.
+        assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
+        let ids = t.state.credentials.task_ids();
+        let task = k.processes().task_ref(c.process().pid);
+        let other = crate::processes::TaskRef::test(task.id, task.serial() + 1);
+        for scope in [1, 2, 4] {
+            let signal = || signals::PendingSignal::user(0, 0);
+            let send = |task| {
+                let sent = k
+                    .processes()
+                    .send_by_pidfd((1, &ids), task, scope, signal());
+                sent.map_err(|e| e.0)
+            };
+            assert_eq!(send(task), Ok(()), "{scope}");
+            assert_eq!(send(other), Err(3), "{scope}");
+        }
+    }
+    /// A pidfd of a thread that is gone, whose ID the caller has by now, is
+    /// not the caller's: a siginfo only the thread itself may send is
+    /// refused (`EPERM`) before the task is looked for.
+    #[test]
+    fn a_pidfd_of_an_earlier_task_of_the_callers_id_is_not_the_callers() {
+        let (mut k, mut t, m) = setup();
+        block(&mut k, &mut t, &m);
+        let processes = k.processes();
+        let own = processes.task_ref(t.tid);
+        let earlier = crate::processes::TaskRef::test(own.id, own.serial() + 1);
+        // SIGUSR1 with `SI_USER`.
+        let info: Vec<u8> = [10u32, 0, 0, 0].map(u32::to_le_bytes).concat();
+        m.write(GuestAddr(DATA + 256), &[0; 128]).unwrap();
+        m.write(GuestAddr(DATA + 256), &info).unwrap();
+        for (task, given) in [(own, 0), (earlier, Errno::EPERM.to_syscall_return())] {
+            let attr = processes.pid_attr(own);
+            let file = crate::processes::PidFd::kept(&processes, task, attr, true);
+            let fd = k.files.reserve(64).unwrap();
+            k.files
+                .fill(fd, crate::files::Descriptor::unnamed(file, true));
+            let send = [u64::from(fd), 10, DATA + 256, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 424, send), given);
+        }
+    }
+    /// A stop made before a SIGCONT and sent by pidfd after it stops the
+    /// process.
+    #[test]
+    fn a_stop_by_pidfd_is_sent_after_the_sigcont_before_it() {
+        let (mut k, mut t, m) = setup();
+        for scope in [1, 2, 4] {
+            let (mut c, mut ct, cm) = fork(&mut k, &mut t, &m);
+            assert_eq!(syscall(&mut c, &mut ct, &cm, 109, [0; 6]), 0);
+            let pid = c.process().pid;
+            let stop = signals::PendingSignal::user(19, 0);
+            let cont = [u64::from(pid), 18, 0, 0, 0, 0];
+            assert_eq!(syscall(&mut k, &mut t, &m, 62, cont), 0);
+            let ids = t.state.credentials.task_ids();
+            let task = k.processes().task_ref(pid);
+            k.processes()
+                .send_by_pidfd((1, &ids), task, scope, stop)
+                .unwrap();
+            c.checkpoint(&mut ct, &cm);
+            assert!(c.group.is_stopped(), "{scope}");
+        }
     }
     #[test]
     fn pidfd_send_signal_takes_the_self_sentinels() {

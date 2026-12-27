@@ -8404,12 +8404,13 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
 - `kill` は、Linux の `kill_something_info` と同じように、PID かそのスレッドの ID
   でそのプロセスに、0 で呼び出し元のプロセスグループに、`-pgid` でほかのグループに、
   -1 で最初のプロセスと呼び出し元以外のすべてのプロセスに届きます。終わったプロセスも、
-  回収されるまでは数えます。`tkill` と `tgkill` は、Linux の `do_send_specific` と同じように
-  どのプロセスのスレッドにも届き、`tgkill` はプロセス `tgid` のスレッドにだけ届きます。0 以下の
+  回収されるまでは数えますが、シグナルは積みません。`tkill` と `tgkill` は、
+  Linux の `do_send_specific` と同じようにどのプロセスのスレッドにも届き、`tgkill` はプロセス `tgid` のスレッドにだけ届きます。0 以下の
   ID は先に `EINVAL` を返します。送る相手がなければ、`kill`・`tkill`・`tgkill`・
   `rt_sigqueueinfo`・`rt_tgsigqueueinfo`・`pidfd_send_signal` は無効なシグナルでも `ESRCH`
-  を返し、相手がいれば無効なシグナルは許可より先に `EINVAL` を返します。終わった最初の
-  スレッドも、プロセスが回収されるまでは残っていて、そこへの `tkill`、`tgkill`、
+  を返し（`pidfd_send_signal` は先に、呼び手の PID 名前空間がタスクに番号を付けているかを見て、
+  付けていなければ `EINVAL` を返します）、相手がいれば無効なシグナルは許可より先に `EINVAL` を
+  返します。終わった最初のスレッドも、プロセスが回収されるまでは残っていて、そこへの `tkill`、`tgkill`、
   `rt_tgsigqueueinfo` は成功し、何も積みません。Linux の
   `check_kill_permission` と同じく、スレッドがほかのプロセスに送れるのは、実ユーザー ID か
   実効ユーザー ID が相手の実 ID か保存 ID と同じか、`CAP_KILL` があるときで、`SIGCONT` は
@@ -8596,7 +8597,9 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `pidfd_getfd` は、Linux がタスクをその ID で探すのと同じく、そのプロセスの記述子を取り出します。
   `waitid(P_PIDFD)` はそこに子を見つけず（`ECHILD`）、Linux の `pidfd_get_task` と同じく
   `process_madvise`・`process_mrelease` もプロセスを見つけません（`ESRCH`）。
-  `pidfd_send_signal` は pidfd の代わりに Linux の特別な値も受け付けます。
+  `pidfd_send_signal` は、呼び手の PID 名前空間が番号を付けていないタスクの pidfd には、フラグの次に、
+  ほかの何より先に `EINVAL` を返します。タスクがもうないときも同じです。
+  pidfd の代わりに Linux の特別な値も受け付けます。
   `PIDFD_SELF_THREAD`（-10000）は呼んだスレッドに `tkill` と同じく（`SI_TKILL`）、
   `PIDFD_SELF_THREAD_GROUP`（-10001）はそのプロセスに `kill` と同じく送ります。
   範囲のフラグを 1 つ付けると、その範囲に置き換わります（知らないフラグや 2 つ以上は、
