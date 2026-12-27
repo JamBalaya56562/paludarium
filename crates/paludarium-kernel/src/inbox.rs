@@ -9,6 +9,19 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+/// The process an inbox serves ([`SignalInbox::serve`]). It is behind a trait
+/// object as the process has inboxes itself: were its type named here, the
+/// compiler would go round through it to tell whether either is `Send`, which
+/// takes stable Rust past its recursion limit in the crates that ask.
+trait Served: Send + Sync {
+    fn send_from_outside(&self, number: i32) -> Result<(), Errno>;
+}
+impl Served for crate::ThreadGroup {
+    fn send_from_outside(&self, number: i32) -> Result<(), Errno> {
+        self.send_outside(number)
+    }
+}
+
 pub struct SignalInbox {
     queue: Mutex<Vec<signals::PendingSignal>>,
     wake: Arc<AtomicBool>,
@@ -57,6 +70,8 @@ pub struct SignalInbox {
     left: AtomicBool,
     /// Whom the signals sent to its thread count for.
     account: Mutex<Account>,
+    /// The process whose signals come here from outside ([`Self::serve`]).
+    process: Mutex<Option<std::sync::Weak<dyn Served>>>,
 }
 impl Default for SignalInbox {
     fn default() -> Self {
@@ -80,6 +95,7 @@ impl Default for SignalInbox {
             exits: AtomicBool::default(),
             left: AtomicBool::default(),
             account: Mutex::default(),
+            process: Mutex::default(),
             wake,
             blocked,
         }
@@ -222,9 +238,25 @@ impl SignalInbox {
     }
     /// Queues a signal for the single guest process from outside the
     /// emulator. The guest cannot see the sender, so `si_pid` is 0, as a PID
-    /// namespace reports a sender outside it.
+    /// namespace reports a sender outside it. Once a program runs it is
+    /// sent as any other signal of its process.
     pub fn send(&self, number: i32) -> Result<(), Errno> {
-        self.send_from(number, 0, 0)
+        let process = self.process.lock().unwrap_or_else(PoisonError::into_inner);
+        let served = process.as_ref().and_then(std::sync::Weak::upgrade);
+        match served.filter(|_| (1..=64).contains(&number)) {
+            Some(served) => {
+                drop(process);
+                served.send_from_outside(number)
+            }
+            // Under the lock, so that a program that begins has it before its
+            // first look.
+            None => self.send_from(number, 0, 0),
+        }
+    }
+    /// [`Self::send`] sends to the process of `group` from now on.
+    pub(crate) fn serve(&self, group: &Arc<crate::ThreadGroup>) {
+        let group: Arc<dyn Served> = Arc::<crate::ThreadGroup>::clone(group);
+        *self.process.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(&group));
     }
     /// Queues a signal that process `sender`, of real user ID `uid`, sent
     /// (`SI_USER`).
@@ -359,8 +391,10 @@ impl SignalInbox {
             s.number == signal.number && s.target == signals::PendingTarget::Thread
         };
         if !queue.iter().any(same) {
+            let number = signal.number;
             signals::queue(process, signal);
             signals::refresh_own(process);
+            self.tif.complete(number);
         }
     }
     pub(crate) fn subscribe(&self, wake: &Arc<AtomicBool>) {
@@ -604,13 +638,13 @@ impl SignalInbox {
             .count();
         (set, coming as u64)
     }
-    /// Whether a signal `fatal` picks is queued, without taking it in.
-    pub(crate) fn queued_any(&self, fatal: &dyn Fn(i32) -> bool) -> bool {
+    /// Whether a signal `picks` picks is queued, without taking it in.
+    pub(crate) fn queued_any(&self, picks: impl Fn(&signals::PendingSignal) -> bool) -> bool {
         self.queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .any(|s| fatal(s.number))
+            .any(picks)
     }
     /// Its thread is past its last signal (`exit_signals`): those sent to it
     /// alone go, and no more are queued for it.
@@ -622,6 +656,7 @@ impl SignalInbox {
     /// It is a new thread's, though one that ended may have had it: a
     /// runtime's next program runs with the same.
     pub(crate) fn enter(&self) {
+        self.exits.store(false, Ordering::SeqCst);
         self.left.store(false, Ordering::Relaxed);
     }
     /// Whether [`Self::leave`] ran.

@@ -175,6 +175,50 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
 }
 
+/// A signal sent before a run waits for it, and what ended one run leaves
+/// nothing for the next.
+#[test]
+fn a_session_runs_again_after_a_signal_ended_it() {
+    // HELLO's write, then a loop without end.
+    let mut code = HELLO[..22].to_vec();
+    code.extend([0xeb, 0xfe]);
+    let host = Arc::new(RecordingHost::new());
+    let s = Arc::new(session(&code, host.clone()).with_budget(u64::MAX));
+    let limit = Duration::from_secs(20);
+    // Runs it beside the test, which so ends even if the program does not.
+    let run = || {
+        let (done, finished) = std::sync::mpsc::channel();
+        let s = Arc::clone(&s);
+        std::thread::spawn(move || done.send(s.run()));
+        finished
+    };
+    let ends = |finished: std::sync::mpsc::Receiver<_>, number, round| {
+        let result = finished.recv_timeout(limit);
+        if result.is_err() {
+            s.kill();
+        }
+        assert_eq!(
+            result,
+            Ok(Ok(ExitStatus::Signaled(number))),
+            "round {round}"
+        );
+    };
+    for (round, number) in [15, 15, 9, 10].into_iter().enumerate() {
+        s.signal(15).unwrap();
+        ends(run(), 15, round);
+        let before = host.stdout().len();
+        let finished = run();
+        // Nothing left of the run before ends it: it writes and goes on.
+        let started = std::time::Instant::now();
+        while host.stdout().len() == before && started.elapsed() < limit {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(host.stdout().len() > before && finished.try_recv().is_err());
+        s.signal(number).unwrap();
+        ends(finished, number, round);
+    }
+}
+
 /// A kill reaches a thread that runs without end through the same stop.
 #[test]
 fn kill_reaches_a_guest_that_runs_without_end() {

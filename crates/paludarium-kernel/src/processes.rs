@@ -5,7 +5,6 @@ use crate::inotify::reported_open;
 use crate::namespaces::Namespace;
 use crate::scheduling;
 use crate::targets::Sent;
-use crate::threads::Fate;
 use crate::{Kernel, Next, SignalInbox, Thread, ThreadGroup, ThreadState, signals};
 use paludarium_cpu::{CpuState, reg};
 use paludarium_host::blocked::Look;
@@ -281,7 +280,6 @@ impl Drop for TaskCharge {
 
 const SIGHUP: i32 = 1;
 pub(crate) const SIGCONT: i32 = 18;
-const SIGSTOP: i32 = 19;
 /// RLIMIT_CPU ... RLIMIT_RTTIME.
 pub(crate) const RLIMITS: usize = 16;
 const INFINITY: u64 = u64::MAX;
@@ -1662,13 +1660,18 @@ impl Processes {
                 {
                     // From outside the child's PID namespace it is forced;
                     // the init of one drops what it has no handler for.
+                    // It is sent to the thread that asked for it, for its
+                    // process, also if that one took the leader's number since
+                    // for a new program ([`Self::exec_renumber`]).
                     let from = child.space.number(pid);
-                    let blocked = child.group.blocked(child_pid);
-                    if !child
-                        .group
-                        .drops_as_init(number, from == 0, child_pid, blocked)
-                    {
-                        let _ = child.group.send_process_from(number, from, ids.uid);
+                    let sent = Sent::Thread(tid);
+                    if !child.group.drops_as_init(number, from == 0, sent) {
+                        let signal = signals::PendingSignal {
+                            sender: Some(from),
+                            sender_uid: Some(ids.uid),
+                            ..signals::PendingSignal::user(number, 0)
+                        };
+                        let _ = child.group.send_process_signal_to(signal, sent);
                     }
                 }
             }
@@ -2543,24 +2546,20 @@ impl Processes {
             .map(|((_, event, usage, uid), number)| (number, event, usage, uid)))
     }
     /// Runs `f` with the table locked, as [`Self::job_stop`] holds it.
-    #[cfg(test)]
-    pub(crate) fn with_table_locked(&self, f: impl FnOnce()) {
+    pub(crate) fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
         let _entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        f();
+        f()
     }
     /// Stops `group` (process `pid`) on `signal`, sent at discard generation
     /// `born`. A new group stop is recorded for the parent's wait, and the
     /// parent gets SIGCHLD unless it ignores it or asked for SA_NOCLDSTOP.
     /// Under the table's lock, so a SIGCONT another process or a thread of
-    /// this one sends comes wholly before or after it. A SIGSTOP that a
-    /// SIGCONT took away after it was sent starts no stop, and false is
-    /// returned: Linux takes SIGSTOP and starts the stop under one hold of the
-    /// process's lock, so such a SIGCONT came before the SIGSTOP was taken and
-    /// discarded it. The job control signals start their stop anyway, as Linux
-    /// lets go of that lock between the two for them.
+    /// this one sends comes wholly before or after it. A stop signal that a
+    /// SIGCONT took away after it was sent starts no stop, though a thread had
+    /// taken it, and false is returned.
     pub(crate) fn job_stop(&self, pid: u32, group: &ThreadGroup, signal: i32, born: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if signal == SIGSTOP && group.discarded_since(signal, born) {
+        if group.discarded_since(signal, born) {
             return false;
         }
         if !group.job_stop() {
@@ -3555,9 +3554,10 @@ impl Processes {
         // for, as the receiving thread (the leader for its process) blocks
         // it or not; a signal it blocked it drops when it takes it.
         let receiver = thread.unwrap_or(named);
-        let blocked = entry.group.blocked(receiver);
         if (1..=64).contains(&number)
-            && entry.group.drops_as_init(number, forced, receiver, blocked)
+            && entry
+                .group
+                .drops_as_init(number, forced, Sent::Thread(receiver))
         {
             return Ok(());
         }
@@ -3573,22 +3573,7 @@ impl Processes {
             Self::report_continue(entries, pid);
             return Ok(());
         }
-        // Whether it ends the whole process from the moment it is sent, as
-        // Linux's complete_signal marks it, depends on the process as it
-        // takes it.
-        let fate = if entry.status.is_none() {
-            let sent = Sent::Thread(receiver);
-            entry
-                .group
-                .end_at_send(&mut signal, sent, thread.is_some())?
-        } else {
-            Fate::Goes
-        };
-        if fate == Fate::Dropped {
-            return Ok(());
-        }
-        // It has ended the process, queued or not.
-        send(&entry.group, signal).or_else(|e| if fate == Fate::Ends { Ok(()) } else { Err(e) })
+        send(&entry.group, signal)
     }
 }
 
@@ -4160,7 +4145,7 @@ impl Kernel {
         };
         let traced = self.processes.traces.tracer_of(thread.tid).is_some();
         let _apart = crate::waits::Apart::new();
-        let _sleeps = self.inbox.tif().sleep_killable();
+        let _sleeps = self.group.sleep_killable(&self.inbox, thread.tid);
         let _shown = self.inbox.tif().sleep_uninterruptible();
         // The call that made the child is over: this shows the thread asleep.
         let _attached = paludarium_host::blocked::attach(self.inbox.blocked_flag());
@@ -4178,16 +4163,13 @@ impl Kernel {
             self.group.expire_due(now);
             self.group.pass_process(&mut thread.state);
             self.inbox.drain(&mut thread.state);
-            // `complete_signal` leaves a traced task's signals to its tracer.
+            // `complete_signal` leaves a traced task's signals to its tracer,
+            // but for SIGKILL.
             let killed = thread.state.pending.iter().any(|s| s.number == 9);
-            let fatal = killed
-                || self.group.killed()
-                || !traced
-                    && (signals::fatal_pending(&thread.state)
-                        || self
-                            .group
-                            .fatal_pending(&self.inbox, thread.state.signal_mask));
-            if fatal {
+            let timed = !traced
+                && (signals::timer_ends(&thread.state)
+                    || self.group.timer_ends(&self.inbox, thread.state.signal_mask));
+            if killed || timed || self.group.status().is_some() {
                 return Ok(());
             }
             // A signal it does not take keeps its inbox's wake set.
