@@ -8,8 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -602,18 +604,27 @@ static void asked_again(void) {
         close(folder);
         if (!busy) check("proc", mount("proc", "/proc", "proc", 0, NULL));
     }
-    static const char *const files[] = {"/dev/fd/../comm", "/proc/../dev/shm/mount-in-use"};
+    static const char *const links[] = {"/proc/self/fd/0", "/dev/fd/0", "/dev/fd/./0"};
+    for (int i = 0; i < 3; i++) {
+        int link = open(links[i], O_PATH | O_NOFOLLOW), busy = umount2("/proc", 0) ? errno : 0;
+        printf("%s as a link: opened %d, unmounted %d\n", links[i], link < 0 ? errno : 0, busy);
+        close(link);
+        if (!busy) check("proc", mount("proc", "/proc", "proc", 0, NULL));
+    }
+    char shared[80];
+    snprintf(shared, sizeof shared, "/proc/../dev/shm/mount-in-use-%d", (int)getpid());
+    const char *const files[] = {"/dev/fd/../comm", shared};
     for (int i = 0; i < 2; i++) {
         int file = open(files[i], O_WRONLY | O_CREAT, 0600), failed = file < 0 ? errno : 0;
         int with = flagged("/proc", MS_RDONLY);
         close(file);
         int without = flagged("/proc", MS_RDONLY), again = open(files[i], O_WRONLY);
-        printf("%s: opened %d, /proc read-only %d, closed %d", files[i], failed, with, without);
+        printf("%s: opened %d, /proc read-only %d, closed %d", i ? "/proc/../dev/shm" : files[i], failed, with, without);
         printf(", opened again %d\n", again < 0 ? errno : 0);
         close(again);
         check("writable", flagged("/proc", 0));
     }
-    check("remove", unlink("/dev/shm/mount-in-use"));
+    check("remove", unlink(shared));
     /* Below a new root it is the /proc there that the link leads to. */
     check("root", mount("t", "m", "tmpfs", 0, NULL) || mkdir("m/dev", 0755) || mkdir("m/proc", 0755) ||
                       mount("/dev", "m/dev", NULL, MS_BIND, NULL) || mount("proc", "m/proc", "proc", 0, NULL));
@@ -639,6 +650,82 @@ static void asked_again(void) {
     close(gate[1]);
     check("umount", (outside && umount2("/proc", 0)) || (inside && umount2("m/proc", 0)) || umount2("m/dev", 0) ||
                         umount2("m", 0));
+}
+/* A terminal keeps the mount in use that its master was opened on, opened by
+ * its name or by the master. */
+static void terminals(void) {
+    for (int by_name = 0; by_name < 2; by_name++) {
+        check("bind", mount("/dev/pts", "m", NULL, MS_BIND, NULL));
+        int master = open("m/ptmx", O_RDWR | O_NOCTTY), zero = 0, number = -1;
+        /* TIOCSPTLCK, TIOCGPTN and TIOCGPTPEER. */
+        check("master", master < 0 || ioctl(master, 0x40045431, &zero) || ioctl(master, 0x80045430, &number));
+        char name[32];
+        snprintf(name, sizeof name, "m/%d", number);
+        int terminal = by_name ? open(name, O_RDWR | O_NOCTTY) : ioctl(master, 0x5441, O_RDWR | O_NOCTTY);
+        int failed = terminal < 0 ? errno : 0;
+        close(master);
+        int with = umount2("m", 0) ? errno : 0;
+        close(terminal);
+        int without = with && umount2("m", 0) ? errno : 0;
+        printf("a terminal by its %s: opened %d, unmounted %d, closed %d\n", by_name ? "name" : "master", failed, with,
+               without);
+    }
+}
+/* Such a terminal of a master is on its master's mount, not on what is at the
+ * place of that by then: a second mount there, one on the terminal's own name,
+ * or the copy of another namespace. */
+static void terminals_since(void) {
+    static const char *const since[] = {"a mount above", "a mount on its name", "a new namespace"};
+    int over = open("over", O_WRONLY | O_CREAT, 0600);
+    check("a file", over < 0 || close(over));
+    for (int i = 0; i < 3; i++) {
+        check("bind", mount("/dev/pts", "m", NULL, MS_BIND, NULL));
+        int master = open("m/ptmx", O_RDWR | O_NOCTTY), zero = 0, number = -1;
+        check("master", master < 0 || ioctl(master, 0x40045431, &zero) || ioctl(master, 0x80045430, &number));
+        char other[32] = "m";
+        if (i == 1) snprintf(other, sizeof other, "m/%d", number);
+        int ready[2], gate[2], status = 0;
+        char c = 0;
+        check("pipes", pipe(ready) || pipe(gate));
+        pid_t child = i == 2 ? forked() : 0;
+        if (child == 0) {
+            if (i == 2) check("namespace", unshare(CLONE_NEWNS));
+            else check("bind", mount(i ? "over" : "/dev/pts", other, NULL, MS_BIND, NULL));
+            int terminal = ioctl(master, 0x5441, O_RDWR | O_NOCTTY), failed = terminal < 0 ? errno : 0;
+            struct statfs on = {0};
+            int told = fstatfs(terminal, &on) ? errno : 0;
+            int gone = umount2(other, 0) ? errno : 0;
+            printf("a terminal by its master after %s: opened %d, statfs %d %#lx, that unmounted %d\n", since[i], failed,
+                   told, (unsigned long)on.f_type, gone);
+            if (gone) check("detach", umount2(other, MNT_DETACH));
+            fflush(stdout);
+            close(master);
+            if (i == 2) {
+                /* Its terminal alone is on the first namespace's mount. */
+                close(gate[1]);
+                _exit(write(ready[1], &c, 1) != 1 || read(gate[0], &c, 1) != 1);
+            }
+            for (int end = 0; end < 2; end++) {
+                close(ready[end]);
+                close(gate[end]);
+            }
+            int with = umount2("m", 0) ? errno : 0;
+            close(terminal);
+            printf("the master's own unmounted %d, closed %d\n", with, with && umount2("m", 0) ? errno : 0);
+            continue;
+        }
+        close(ready[1]);
+        close(gate[0]);
+        check("its terminal", read(ready[0], &c, 1) != 1);
+        close(master);
+        int with = umount2("m", 0) ? errno : 0;
+        check("let go", write(gate[1], &c, 1) != 1);
+        check("wait", waitpid(child, &status, 0) != child || status);
+        printf("the master's own unmounted %d, closed %d\n", with, with && umount2("m", 0) ? errno : 0);
+        close(ready[0]);
+        close(gate[1]);
+    }
+    check("remove", unlink("over"));
 }
 /* Whether the process comes to sleep, as in an open that waits. */
 static int comes_to_wait(pid_t pid) {
@@ -716,6 +803,8 @@ int main(void) {
     char c, dir[] = "/tmp/mount-in-use-XXXXXX";
     alarm(60);
     if (getenv("HELD_PROGRAM")) return write(1, "x", 1) != 1 || read(0, &c, 1) != 0;
+    /* A child that is gone fails its check, and no signal ends this one. */
+    signal(SIGPIPE, SIG_IGN);
     umask(0);
     if (unshare(CLONE_NEWNS) || mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL)) {
         printf("no mount namespace: %d\n", errno);
@@ -734,6 +823,8 @@ int main(void) {
     queues();
     refused_opens();
     asked_again();
+    terminals();
+    terminals_since();
     waiting_fifos();
     old_roots();
     if (unlink("to-f") || unlink("to-new") || rmdir("m") || chdir("/") || rmdir(dir)) printf("left something: %d\n", errno);

@@ -4362,6 +4362,9 @@ impl NamespacedFs {
             }
             table.update(|entries| {
                 for mut e in held {
+                    // As they are now: a remount may have changed them since it
+                    // was found to go.
+                    e.flags = e.token.flags.load(Ordering::SeqCst);
                     (e.group, e.master) = (0, 0);
                     e.point = alone(e.id());
                     e.token.unmounted.store(true, Ordering::SeqCst);
@@ -4834,8 +4837,8 @@ impl NamespacedFs {
     /// (`do_remount`), or with none the superblock alone, in whichever
     /// namespace it is: to make the superblock read-only, no file may be
     /// open for writing on any of its mounts, nor any of its files be in use
-    /// with no name left, but for the root, a host folder and `/dev`, which do
-    /// not count those (`sb_prepare_remount_readonly`, `EBUSY`), and `read_only` none
+    /// with no name left, but for the root, a host folder, `/dev` and
+    /// `/dev/mqueue`, which do not count those (`sb_prepare_remount_readonly`, `EBUSY`), and `read_only` none
     /// leaves that as it is; then `configure` checks and makes a tmpfs's new
     /// settings from the old ones (none for the lower file system's) and the
     /// blocks and inodes its files use, and `common` its other flags from the

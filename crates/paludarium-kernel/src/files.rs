@@ -14806,17 +14806,20 @@ pub(crate) fn in_net(path: &[u8]) -> bool {
 }
 /// Fills number `n` with the slave `file` at `path` that an open with `flags`
 /// of its master's (`TIOCGPTPEER`) gave, at the place `shown` if its devpts
-/// is mounted elsewhere, and tells the watches of the slave.
+/// is mounted elsewhere, on the mount that it `keeps`, and tells the watches of
+/// the slave.
 pub(crate) fn fill_peer(
     c: &Context<'_>,
     n: u32,
     file: Arc<dyn FileHandle>,
     (path, shown): (Vec<u8>, Option<Vec<u8>>),
+    keeps: Option<Arc<paludarium_vfs::MountPin>>,
     flags: u32,
 ) {
     let mut d = Descriptor {
         path,
         shown,
+        keeps,
         ..Descriptor::unnamed(file, flags & 0x80000 != 0)
     };
     d.told = made_opened(c, &d, flags, None);
@@ -16943,6 +16946,10 @@ fn mount_reached(
             let shown = shown.filter(|_| in_proc(&walked) == in_proc(p));
             mount_reached(c, folder, &walked, shown, flags)
         };
+    }
+    // A link on the way is followed whatever the flags are.
+    if let Some(target) = crate::devices::through_link(p) {
+        return led(&target);
     }
     if (flags & O_NOFOLLOW == 0 || p.ends_with(b"/"))
         && let Some(crate::devices::Entry::Link(target)) =

@@ -2465,7 +2465,7 @@ still follow 7.0 and are moving to master
   changes a quota limit, is `EINVAL`) and shown, but do nothing, and
   `casefold` and `strict_encoding` are not supported (`EINVAL`), where
   Linux's tmpfs can ignore case. A remount read-only of a whole file system
-  from start-up (the root, a host folder or `/dev`) is not refused for a file that
+  from start-up (the root, a host folder, `/dev`, or `/dev/mqueue` by a bind mount of it) is not refused for a file that
   is unlinked but still open (Linux's `s_remove_count`); this is being implemented.
   Nor is one refused while a process has a removed directory of the file system
   as its root since `chroot` (`EBUSY` on Linux), and a call of another thread
@@ -2484,6 +2484,13 @@ still follow 7.0 and are moving to master
   ask the mount the file was opened on for `EROFS`, `mmap` asks it for
   `noexec`, and `fstatfs` tells of it, wherever that mount is now, as on
   Linux. An open file keeps such a mount in use, so `umount2` of it is `EBUSY`.
+  The terminal that `TIOCGPTPEER` opens does so where its master was opened by a
+  `ptmx` in a devpts, but not by `/dev/ptmx` or by a `ptmx` that is mounted
+  alone. Once the master's mount is moved, detached or covered by another file
+  system, `TIOCGPTPEER` is `ENOENT`, where Linux opens the terminal. A mount on
+  a terminal's name can still be unmounted by that name once the terminal's
+  master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
+  the devpts below stays in use (`EBUSY`). These are being implemented.
   A change of the extended attributes, `truncate`, `access` or an exec by a
   link in `/proc/self/fd` to a file that still has a name there finds the mount
   by the path the file was opened at, or by where it now is, so a remount or a
