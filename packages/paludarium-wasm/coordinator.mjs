@@ -172,27 +172,45 @@ function deliver(entry) {
   if (entry.peerEnded) e.net_end(entry.id);
   settle(entry);
 }
-/** Moves what the guest queued to the socket, and passes on its shutdown and close. */
+/**
+ * Moves what the guest queued to the socket, and passes on its shutdown and close. The guest runs meanwhile: only what
+ * it sent before a close seen here at the start is sure to be in the queue, and one that comes later kicks again.
+ * After a close a socket of this process takes all that is left at once. A relay takes no more than its window: when
+ * it credits nothing for CLOSED_MS, as long as it waits itself, the peer gets no more, and its end. It credits a write
+ * to the peer only once that is through, so a peer that reads very slowly is cut off too.
+ */
+const CLOSED_MS = 30_000;
 function pump(entry) {
   if (abandoned || entry.released) return;
-  deliver(entry);
-  while (entry.open && !entry.blocked) {
+  const before = e.net_state(entry.id);
+  if (before < 0 || before & 2) {
+    // Nobody reads any more: what comes is read and dropped, up to the peer's end.
+    entry.guestClosed = true; entry.pending = null; entry.socket.resume();
+  } else deliver(entry);
+  if (entry.released) return;
+  while (entry.open && (!entry.blocked || entry.guestClosed && !entry.job.relay)) {
     const id = e.net_take(entry.id, 65536);
     if (!id) break;
-    if (!entry.socket.write(takeBuffer(e, id, memory))) { entry.blocked = true; entry.socket.once("drain", () => { entry.blocked = false; pump(entry); }); }
+    if (!entry.socket.write(takeBuffer(e, id, memory)) && !entry.blocked) { entry.blocked = true; entry.socket.once("drain", () => { entry.blocked = false; clearTimeout(entry.timer); entry.timer = undefined; pump(entry); }); }
   }
-  const state = e.net_state(entry.id);
-  if (state < 0 || state & 2) {
-    entry.guestClosed = true; entry.pending = null;
-    if (entry.open) entry.socket.end(); else entry.socket.destroy();
+  if (entry.guestClosed) {
+    if (!entry.open) entry.socket.destroy();
+    else if (entry.blocked && entry.job.relay) entry.timer ??= setTimeout(giveUp, CLOSED_MS, entry);
+    else if (!entry.ended) { entry.ended = true; entry.socket.end(); }
     settle(entry);
-  } else if (state & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
+  } else if (e.net_state(entry.id) & 1 && entry.open && !entry.ended) { entry.ended = true; entry.socket.end(); }
+}
+/** Ends a closed connection whose relay credited nothing for long: what the guest had sent and waits here goes. */
+function giveUp(entry) {
+  if (abandoned || entry.released || entry.ended) return;
+  for (let id; (id = e.net_take(entry.id, 1 << 20));) e.buffer_drop(id);
+  entry.ended = true; entry.socket.end();
 }
 /** Releases the handle once the socket is closed and nothing received waits for a guest still using it. */
 function settle(entry) { if (entry.closed && (!entry.pending || entry.guestClosed)) release(entry); }
 function release(entry) {
   if (entry.released) return;
-  entry.released = true; sockets.delete(entry.id);
+  entry.released = true; sockets.delete(entry.id); clearTimeout(entry.timer);
   if (!abandoned) e.net_release(entry.id);
 }
 async function netRequest(job, request) {
@@ -215,9 +233,9 @@ async function netRequest(job, request) {
     return;
   }
   if (request.op !== "open") return;
-  if (!job?.network) { e.net_failed(request.id, 101); e.net_release(request.id); return; }
+  if (!job?.network) { e.net_failed(request.id, 101, 0, 0, 0); e.net_release(request.id); return; }
   const target = splitAddress(request.address);
-  if (!target) { e.net_failed(request.id, 22); e.net_release(request.id); return; }
+  if (!target) { e.net_failed(request.id, 22, 0, 0, 0); e.net_release(request.id); return; }
   // Half-open, as TCP: the peer's end leaves this side able to send.
   const socket = job.relay ? relaySocket(job, target) : (await import("node:net")).connect({ host: target.ip, port: target.port, allowHalfOpen: true });
   if (abandoned) { socket.destroy(); return; }
@@ -229,16 +247,23 @@ async function netRequest(job, request) {
     withBytes(encoder.encode(joinAddress(socket.localAddress, socket.localPort)), id => e.net_connected(entry.id, id));
     pump(entry);
   });
-  socket.on("data", chunk => {
-    if (abandoned || entry.released) return;
+  const received = chunk => {
     const now = performance.now();
     if (!entry.pending) entry.first = now;
     entry.last = now;
     entry.pending = entry.pending ? concat(entry.pending, chunk) : chunk;
-    deliver(entry);
-  });
+  };
+  socket.on("data", chunk => { if (abandoned || entry.released) return; received(chunk); deliver(entry); });
   socket.on("end", () => { if (abandoned || entry.released) return; entry.peerEnded = true; if (!entry.pending) e.net_end(entry.id); });
-  socket.on("error", cause => { if (!abandoned && !entry.released && !entry.guestClosed) e.net_failed(entry.id, errnoOf(cause)); });
+  socket.on("error", cause => {
+    if (abandoned || entry.released || entry.guestClosed) return;
+    // What a paused socket read ahead comes no more by itself once it failed: it waits here too.
+    for (let chunk; (chunk = socket.read?.());) received(chunk);
+    // The guest hears of the failure with all of it there to read.
+    const rest = entry.pending, tell = id => e.net_failed(entry.id, errnoOf(cause), id, entry.first, performance.now() - entry.last);
+    entry.pending = null;
+    if (rest) withBytes(rest, tell); else tell(0);
+  });
   socket.on("close", () => { entry.open = false; entry.closed = true; job.sockets.delete(entry); settle(entry); });
 }
 function closeSockets(job) {

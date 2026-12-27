@@ -32,9 +32,9 @@ pub trait Driver: Send + Sync {
 /// The bytes in a page, whole ones of which a stream's bytes count as.
 pub(crate) const PAGE: usize = 4096;
 /// What a stream may hold of the bytes received, however full the limit is,
-/// and the most its driver reads at once under a limit without memory kept
-/// for that. So however many bytes come at once, each stream goes past the
-/// limit by no more ([`Stream::wants`]).
+/// and the most a native driver reads at once under a limit without memory
+/// kept for that. So however many bytes come at once, each stream goes past
+/// the limit by no more ([`State::keep`]).
 pub(crate) const FIRST: usize = 4 * PAGE;
 /// The most bytes a stream takes from the host at a time.
 pub(crate) const PIECE: usize = 64 * 1024;
@@ -136,6 +136,9 @@ struct State {
     local: Option<SocketAddr>,
     received: VecDeque<u8>,
     received_end: bool,
+    /// The most that the storage of the bytes received counts, once some
+    /// came along with a failure ([`Stream::fail_behind`]).
+    most: Option<usize>,
     sending: VecDeque<u8>,
     /// How many bytes were ever queued to send.
     queued_in_all: u64,
@@ -162,9 +165,10 @@ struct State {
     stamp: Option<u64>,
     /// What limits the memory it holds, and what it counts there: whole
     /// pages of the bytes received and of those to send. A received byte
-    /// counts from when its driver has it from the host until the guest has
-    /// read it, and one to send from the guest's write until the host's
-    /// socket has it. `kept` is for what the driver may read at once. With
+    /// counts from when a native driver has it from the host, or the stream
+    /// has it from another, until the guest has read it, and one to send from
+    /// the guest's write until the host's socket has it, or the other driver
+    /// took it. `kept` is for what the driver may read at once. With
     /// `whole`, as for a connection to the host, the storage of both queues
     /// counts, not only what they hold ([`Stream::set_host_memory`]).
     memory: Option<Arc<dyn Memory>>,
@@ -293,7 +297,7 @@ impl State {
     /// `sending` more to send.
     fn counts(&self, received: usize, sending: usize) -> usize {
         if self.whole {
-            return storage(&self.received)
+            return storage(&self.received).min(self.most.unwrap_or(usize::MAX))
                 + pages(self.kept + received)
                 + storage(&self.sending)
                 + pages(self.with_driver + sending);
@@ -539,6 +543,7 @@ impl Stream {
                 local: None,
                 received: VecDeque::new(),
                 received_end: false,
+                most: None,
                 sending: VecDeque::new(),
                 queued_in_all: 0,
                 receive_limit: BUFFER,
@@ -593,7 +598,6 @@ impl Stream {
     }
     /// [`Self::set_memory`] for a connection to the host, whose storage
     /// counts, also what of it holds nothing: this process has it.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_host_memory(&self, memory: Arc<dyn Memory>) {
         self.lock().whole = true;
         self.set_memory(memory);
@@ -865,6 +869,17 @@ impl Stream {
             self.wake(Event::Failed);
         }
     }
+    /// [`Self::fail`] for a driver that still has `rest`, which came before,
+    /// as [`Self::receive_arrived`] has it. The stream takes all of it,
+    /// though it be more than there is room for: a poll that shows the
+    /// failure shows all there is to read, and nothing is left to wait for.
+    /// What that adds does not count, or it could end the guest.
+    pub fn fail_behind(&self, error: Errno, rest: &[u8], ago: u64, first: u64) {
+        if self.put_in(Cow::Borrowed(rest), ago, Take::Rest) > 0 {
+            self.wake(Event::ReceivedAt(first));
+        }
+        self.fail(error);
+    }
     /// How many more received bytes the stream takes now.
     #[must_use]
     pub fn room(&self) -> usize {
@@ -985,6 +1000,13 @@ impl Stream {
                 bytes => s.received.extend(&bytes[..]),
             }
             s.recount();
+        } else if take == Take::Rest {
+            n = bytes.len();
+            s.kept = 0;
+            s.most = Some(storage(&s.received));
+            s.received.reserve_exact(n);
+            s.received.extend(&bytes[..]);
+            s.recount();
         } else {
             // Piece by piece, as long as there is memory: the driver waits to
             // be kicked with what is left.
@@ -992,9 +1014,10 @@ impl Stream {
             while n < bytes.len() {
                 let kept = s.keep(bytes.len() - n);
                 if kept > 0 {
+                    s.kept = 0;
+                    s.grow(kept);
                     s.received.extend(&bytes[n..n + kept]);
                     n += kept;
-                    s.kept = 0;
                     s.recount();
                 } else if told || !self.starves(&s) {
                     break;
@@ -1313,6 +1336,8 @@ enum Take {
     Memory,
     /// All.
     All,
+    /// All, with nothing more to come: they count no more than those before.
+    Rest,
 }
 
 /// What a native driver's sender is to do next.
@@ -1819,6 +1844,158 @@ mod tests {
         assert_eq!(stream.may_read(), Some(BUFFER));
         stream.receive_all(&[7; BUFFER], 0, None);
         assert_eq!(stream.may_read(), Some(0));
+    }
+    /// For a driver that does not wait and holds what found no room, wherever
+    /// the guest stands and whatever comes: no more than the first bytes count
+    /// past the limit, and nothing once the guest has read all.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn whatever_becomes_of_a_connection_its_count_goes_back() {
+        type Step = fn(&Stream);
+        let guests: [(&str, Step); 4] = [
+            ("open", |_| {}),
+            ("shut", Stream::shutdown_write),
+            ("closed", Stream::close),
+            ("shut and closed", |s| {
+                s.shutdown_write();
+                s.close();
+            }),
+        ];
+        let events: [(&str, Step); 7] = [
+            ("nothing", |_| {}),
+            ("a byte", |s| {
+                s.receive(&[7]);
+            }),
+            ("more than fits", |s| {
+                s.receive(&vec![7; BUFFER]);
+            }),
+            ("the end", Stream::end),
+            ("a failure", |s| s.fail(Errno(104))),
+            ("a failure with the rest", |s| {
+                s.fail_behind(Errno(104), &[7; PIECE], 0, 0);
+            }),
+            ("part of a send taken, then a failure", |s| {
+                let _ = s.write(&[7; PIECE]);
+                s.take(PIECE / 2);
+                s.fail(Errno(104));
+            }),
+        ];
+        for before in [0, 100, FIRST] {
+            for max in [0, FIRST, PIECE + FIRST, 2 * BUFFER] {
+                for (guest, acts) in guests {
+                    for (event, comes) in events {
+                        for steps in [[acts, comes], [comes, acts]] {
+                            let name = format!("{before} {max} {guest} {event}");
+                            let limit = Limit::new(max);
+                            let stream = host_under(&limit);
+                            assert_eq!(stream.receive(&vec![7; before]), before, "{name}");
+                            for step in steps {
+                                step(&stream);
+                                assert!(limit.used() <= max + FIRST, "{name}");
+                            }
+                            // Nobody reads for a guest that closed: what comes is dropped.
+                            if stream.finished().1 {
+                                assert_eq!(stream.receive(&[7; PIECE]), PIECE, "{name}");
+                                assert_eq!((stream.queued().0, limit.used()), (0, 0), "{name}");
+                            }
+                            while matches!(stream.read(&mut [0; PIECE], false), Ok(1..)) {}
+                            stream.receiver_ends(Ok(false));
+                            assert_eq!((stream.queued().0, limit.used()), (0, 0), "{name}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    /// Whatever the driver still has as the connection fails is there to read
+    /// once a poll shows the failure, the error comes behind it, and it adds
+    /// nothing to what counts.
+    #[test]
+    fn a_failure_shows_with_all_that_came_before_it() {
+        const RESET: Errno = Errno(104);
+        for max in [None, Some(0), Some(FIRST), Some(BUFFER), Some(4 * BUFFER)] {
+            for before in [0, 100, FIRST, BUFFER] {
+                for rest in [0, 100, 6 * PIECE] {
+                    let name = format!("{max:?} {before} {rest}");
+                    let limit = Limit::new(max.unwrap_or(0));
+                    let stream = if max.is_some() {
+                        host_under(&limit)
+                    } else {
+                        let stream = Stream::new("127.0.0.1:80".parse().unwrap());
+                        stream.connected(None);
+                        stream
+                    };
+                    let bytes: Vec<u8> = (0..before + rest).map(|i| (i % 251) as u8).collect();
+                    let taken = stream.receive(&bytes[..before]);
+                    let counted_before = limit.used();
+                    let woken = counted(&stream);
+                    stream.fail_behind(RESET, &bytes[taken..], 0, 0);
+                    assert!(woken.load(Ordering::SeqCst) > 0, "{name}");
+                    let (ready, phase) = stream.look();
+                    assert!(ready.failed && ready.readable && ready.writable, "{name}");
+                    assert_eq!(phase, Phase::Failed(RESET), "{name}");
+                    assert_eq!(stream.queued().0, bytes.len(), "{name}");
+                    assert_eq!(stream.write(b"x"), Err(RESET), "{name}");
+                    assert!(limit.used() <= counted_before, "{name}");
+                    let mut got = Vec::<u8>::new();
+                    while got.len() < bytes.len() {
+                        let mut part = vec![0; PIECE];
+                        let n = stream.read(&mut part, false).unwrap();
+                        // A read is short only at the end.
+                        assert_eq!(n, PIECE.min(bytes.len() - got.len()), "{name}");
+                        got.extend(&part[..n]);
+                        assert!(limit.used() <= counted_before, "{name}");
+                    }
+                    assert!(got == bytes, "{name}");
+                    assert_eq!(stream.read(&mut [0; 1], false), Err(RESET), "{name}");
+                    assert_eq!(limit.used(), 0, "{name}");
+                }
+            }
+        }
+    }
+    /// A driver that waits with bytes hands over what fits, with storage no
+    /// longer than what counts, and the rest once there is room again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn what_a_driver_waits_with_passes_the_limit_by_the_first_bytes_at_most() {
+        for max in [
+            0,
+            PAGE,
+            FIRST,
+            3 * PAGE + 1,
+            PIECE,
+            PIECE + PAGE,
+            BUFFER,
+            4 * BUFFER,
+        ] {
+            for piece in [1000, PAGE, PIECE, BUFFER] {
+                let limit = Limit::new(max);
+                let stream = host_under(&limit);
+                let bytes: Vec<u8> = (0..BUFFER + 1000).map(|i| (i % 251) as u8).collect();
+                let (mut given, mut got) = (0, Vec::<u8>::new());
+                while got.len() < bytes.len() {
+                    while given < bytes.len() {
+                        let end = bytes.len().min(given + piece);
+                        let n = stream.receive(&bytes[given..end]);
+                        given += n;
+                        assert!(
+                            limit.used() <= max + FIRST,
+                            "{max} {piece} {}",
+                            limit.used()
+                        );
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    let mut part = [0; 5000];
+                    let n = stream.read(&mut part, false).unwrap();
+                    assert!(n > 0, "{max} {piece}");
+                    got.extend(&part[..n]);
+                }
+                assert!(got == bytes, "{max} {piece}");
+                assert_eq!(limit.used(), 0, "{max} {piece}");
+            }
+        }
     }
     /// However a write grows the storage, it counts whole; where twice the
     /// storage does not fit the pages needed do, and where those do not, not

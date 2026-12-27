@@ -3619,10 +3619,19 @@ still follow 7.0 and are moving to master
   that let 1000 connections wait with 100 bytes each ran to its end under
   3.9 MiB here and needed 7.1 MiB there, where Linux counts the connections
   themselves too; with 64 KiB each it needed 70 MiB here and 50 MiB there. Not
-  counted yet are the bytes of a connection to the host in the WebAssembly
-  package, the messages of a netlink dump still to come, those
-  `mq_notify` queues on a netlink socket, and what a UDP socket gathers with
-  `UDP_CORK` or `MSG_MORE`; this is being implemented.
+  counted yet are, in the WebAssembly package, what waits outside the guest's
+  sockets for each connection to the host: up to about 192 KiB that came and
+  find no room, at the limit or in a full receive buffer, and 128 KiB that the
+  host's socket has not taken yet, or through a [relay](./relay) about 384 KiB
+  and 320 KiB. As the peer resets the connection, what came and waits there
+  goes into the guest's socket at once, still not counted, so that a poll shows
+  the reset with all there is to read. A connection the guest closed sends what
+  still waits, but the end of the run drops the rest. So does a relay that gets
+  no write to the peer through for 30 seconds, as with a peer that reads
+  nothing, or very slowly. Linux goes on sending in both cases. Nor are the messages of
+  a netlink dump still to come, those `mq_notify` queues on a netlink socket,
+  and what a UDP socket gathers with `UDP_CORK` or `MSG_MORE`; this is being
+  implemented.
 - **Netlink dumps beside other data**: as in Linux master, the next part of
   a dump goes whenever the receive buffer is not full, however large the
   part is. The CI runners' older kernel gives `ENOBUFS` for a part that does
@@ -3672,10 +3681,8 @@ still follow 7.0 and are moving to master
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
   host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its sockets (in the WebAssembly package not those of a
-  connection to the host), not file contents, pipe buffers or the emulator's
-  own memory
-  ([command line](./cli), [Rust](./rust),
+  bytes waiting in its sockets, not file contents, pipe buffers or the
+  emulator's own memory ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver
   times out launching Safari, or the launched Safari never becomes ready. The
