@@ -17,6 +17,19 @@ fn session(code: &[u8], host: Arc<RecordingHost>) -> Session {
     Session::new(config, host).unwrap()
 }
 
+/// Runs `s` beside the test, which fails, rather than waits for good, if the
+/// guest does not end.
+fn ends(s: &Arc<Session>) -> Result<ExitStatus, paludarium_types::Error> {
+    let (done, finished) = std::sync::mpsc::channel();
+    let running = Arc::clone(s);
+    std::thread::spawn(move || done.send(running.run()));
+    let result = finished.recv_timeout(Duration::from_secs(20));
+    if result.is_err() {
+        s.kill();
+    }
+    result.expect("the guest does not end")
+}
+
 #[test]
 fn runs_a_program_to_exit_and_captures_output() {
     let host = Arc::new(RecordingHost::new());
@@ -24,6 +37,35 @@ fn runs_a_program_to_exit_and_captures_output() {
     assert_eq!(s.run(), Ok(ExitStatus::Exited(3)));
     assert_eq!(host.stdout(), b"hi\n");
     assert_eq!(s.termination_detail(), None);
+}
+
+/// A thread that still runs as another ends the process with `exit_group`
+/// has no exception, though its run stops short.
+#[test]
+fn a_thread_running_at_exit_group_leaves_no_termination_detail() {
+    let code = [
+        0xbf, 0, 0x0f, 0x01, 0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0x45, 0x31, 0xc0, // xor r8d, r8d
+        0xb8, 56, 0, 0, 0, // mov eax, clone
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 0x0a, // jne the old thread's part
+        0xc6, 0x04, 0x25, 0x10, 0x20, 0x40, 0, 1, // mov byte [0x402010], 1
+        0xeb, 0xfe, // itself, for good
+        0x80, 0x3c, 0x25, 0x10, 0x20, 0x40, 0, 0, // cmp byte [0x402010], 0
+        0x74, 0xf6, // je the compare
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, exit_group
+        0x0f, 0x05, // syscall
+    ];
+    for _ in 0..20 {
+        let s = Arc::new(session(&code, Arc::new(RecordingHost::new())));
+        assert_eq!(ends(&s), Ok(ExitStatus::Exited(0)));
+        assert_eq!(s.termination_detail(), None);
+    }
 }
 
 #[test]
@@ -152,6 +194,95 @@ fn kill_stops_an_endless_guest_at_a_budget_boundary() {
     s.kill();
     let result = runner.join().unwrap();
     assert_eq!(result, Ok(ExitStatus::Signaled(signal::SIGKILL)));
+    // The kill is in the result. The budget only cuts a run into pieces and
+    // ends no guest, so it is not told as an exception.
+    assert_eq!(s.termination_detail(), None);
+}
+
+/// The exception of one thread stays the detail, though the process it ends
+/// has another thread that runs, whose own run stops short.
+#[test]
+fn an_exception_is_told_though_another_thread_runs() {
+    let code = [
+        0xbf, 0, 0x0f, 0x01, 0, // mov edi, CLONE_VM | FS | FILES | SIGHAND | THREAD
+        0x31, 0xf6, // xor esi, esi
+        0x31, 0xd2, // xor edx, edx
+        0x45, 0x31, 0xd2, // xor r10d, r10d
+        0x45, 0x31, 0xc0, // xor r8d, r8d
+        0xb8, 56, 0, 0, 0, // mov eax, clone
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 0x0a, // jne the old thread's part
+        0xc6, 0x04, 0x25, 0x10, 0x20, 0x40, 0, 1, // mov byte [0x402010], 1
+        0xeb, 0xfe, // itself, for good
+        0x80, 0x3c, 0x25, 0x10, 0x20, 0x40, 0, 0, // cmp byte [0x402010], 0
+        0x74, 0xf6, // je the compare
+        0x0f, 0x0b, // ud2
+    ];
+    for _ in 0..20 {
+        let s = Arc::new(session(&code, Arc::new(RecordingHost::new())));
+        assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGILL)));
+        assert!(
+            matches!(
+                s.termination_detail(),
+                Some(ExitReason::InvalidOpcode { .. })
+            ),
+            "{:?}",
+            s.termination_detail()
+        );
+    }
+}
+
+/// The exception that ended one run is not told of the next, which ends
+/// without one.
+#[test]
+fn an_exception_is_not_told_of_the_next_run() {
+    let code = [
+        0xb8, 83, 0, 0, 0, // mov eax, mkdir
+        0xbf, 0x00, 0x20, 0x40, 0, // mov edi, DATA
+        0xbe, 0xed, 0x01, 0, 0, // mov esi, 0o755
+        0x0f, 0x05, // syscall
+        0x85, 0xc0, // test eax, eax
+        0x75, 0x02, // jne past the ud2, as it is there already
+        0x0f, 0x0b, // ud2
+        0x31, 0xff, // xor edi, edi
+        0xb8, 231, 0, 0, 0, // mov eax, exit_group
+        0x0f, 0x05, // syscall
+    ];
+    let config = Config::new("/prog", vec![b"prog".to_vec()])
+        .with_file("/prog", tiny_exec(&code, b"/tmp/d\0"));
+    let s = Session::new(config, Arc::new(RecordingHost::new())).unwrap();
+    let fs = s.initial_file_system().unwrap();
+    let first = s.run_with_file_system(Arc::clone(&fs));
+    assert_eq!(first, Ok(ExitStatus::Signaled(signal::SIGILL)));
+    assert!(s.termination_detail().is_some());
+    assert_eq!(s.run_with_file_system(fs), Ok(ExitStatus::Exited(0)));
+    assert_eq!(s.termination_detail(), None);
+}
+
+/// A write that finds no memory under the limit ends the guest by SIGKILL:
+/// the fault it stopped with is not what ended it.
+#[test]
+fn a_guest_out_of_memory_leaves_no_termination_detail() {
+    let code = [
+        0xb8, 9, 0, 0, 0, // mov eax, mmap
+        0x31, 0xff, // xor edi, edi
+        0xbe, 0, 0, 0, 4, // mov esi, 64 MiB
+        0xba, 3, 0, 0, 0, // mov edx, PROT_READ | PROT_WRITE
+        0x41, 0xba, 0x22, 0, 0, 0, // mov r10d, MAP_PRIVATE | MAP_ANONYMOUS
+        0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff, 0xff, // mov r8, -1
+        0x45, 0x31, 0xc9, // xor r9d, r9d
+        0x0f, 0x05, // syscall
+        0xc6, 0x00, 1, // mov byte [rax], 1
+        0x48, 0x05, 0, 0x10, 0, 0, // add rax, 4096
+        0xeb, 0xf5, // to the mov
+    ];
+    let mut config =
+        Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", tiny_exec(&code, b""));
+    config.limits.memory = Some(8 << 20);
+    let s = Arc::new(Session::new(config, Arc::new(RecordingHost::new())).unwrap());
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGKILL)));
+    assert_eq!(s.termination_detail(), None);
 }
 
 /// A signal (SIGTERM) sent to a thread running guest code ends its run at once, as
