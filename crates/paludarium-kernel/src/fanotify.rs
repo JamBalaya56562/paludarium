@@ -2228,7 +2228,7 @@ fn mark(c: &mut Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
             return Err(Errno::ENOTDIR);
         }
     }
-    crate::files::may_watch(c, &found.stat, found.held.as_ref())?;
+    crate::files::may_watch(c, &found.stat, &found.asked)?;
     let mut mark_flags = 0;
     let mut mark_fsid = [0, 0];
     if fid_mode != 0 {

@@ -549,7 +549,7 @@ still follow 7.0 and are moving to master
   Linux's, and are being implemented. To write `/proc/<pid>` itself is
   `EPERM` on Linux, where here its mode decides. The process's own `fd` and
   `map_files` let it do anything on Linux, where here a mode or an owner may
-  refuse it (`EACCES`), as it may a new time and an extended attribute by the
+  refuse it (`EACCES`), as it may a watch, a mark, a new time and an extended attribute by the
   path. `..` after another task's `fd`, `fdinfo` or
   `map_files`, and a name looked up from a descriptor of one, is `EACCES` on
   Linux for who may not look in it, where here the first is found and the
@@ -2947,9 +2947,6 @@ still follow 7.0 and are moving to master
   pseudo-terminals of `poll` and `select` alone, and for other calls as soon
   as they let go of the file, and such a call's own event may be lost or go
   to the file that took the number;
-  a watch by the link of a descriptor that holds a file of another PID
-  namespace's `/proc` finds the file by its name, and not one whose name is
-  gone or covered, but for a file of `/proc/<pid>/net`;
   and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
