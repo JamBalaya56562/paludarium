@@ -54,7 +54,7 @@ WebSocket on any path, and answers `GET /healthz` with `ok`.
 | `--listen ip:port` | `PALUDARIUM_RELAY_LISTEN` | Where to listen (default `127.0.0.1:8080`) |
 | `--allow entry` (repeated) | `PALUDARIUM_RELAY_ALLOW` | The relay's allow list, read as `network.allow` is; required |
 | `--origin origin` (repeated) | `PALUDARIUM_RELAY_ORIGINS` | When given, the only page origins it accepts |
-| `--max-connections n` | `PALUDARIUM_RELAY_MAX_CONNECTIONS` | The most WebSockets open at once (default 1024); beyond it a handshake is `503` |
+| `--max-connections n` | `PALUDARIUM_RELAY_MAX_CONNECTIONS` | The most connections at once (default 1024); beyond it a handshake is `503`. One counts until its WebSocket closed and its peer has what was sent |
 | | `PALUDARIUM_RELAY_SECRET` | The key that signs [tickets](#names-and-tickets); random if unset |
 
 Environment variables hold lists separated by commas or spaces, and add to
@@ -169,15 +169,20 @@ Once connected:
 | `{ "op": "nodelay", "on": true }` | client | `TCP_NODELAY` |
 | `{ "op": "credit", "bytes": n }` | client | The guest took `n` more bytes |
 | `{ "op": "credit", "bytes": n }` | relay | The relay wrote `n` more bytes to the peer |
-| `{ "op": "failed", "errno": n }` | relay | The connection failed or was reset |
+| `{ "op": "failed", "errno": n }` | relay | The connection failed or was reset; what the relay had read before comes first |
 
 - **Flow control**, the same in both directions: neither side sends more
-  than 256 KiB of a connection ahead of the other's credit.
+  than 256 KiB of a connection ahead of the other's credit, but for the
+  little the relay had already read as it stopped, or as the connection
+  failed.
   - The relay stops reading from the peer until more credit comes. The
     client credits what the guest took, in quarters of that, and at once
     when it had stopped taking.
   - The relay credits what it wrote to the peer, in quarters of that, and
-    at once when nothing is left to write. It goes on reading the
+    at once when nothing is left to write. It writes at most 64 KiB at a
+    time, and after a write that took a second or more only 4 KiB, which it
+    credits at once: so credit also tells whether a slow peer goes on
+    taking. It goes on reading the
     WebSocket meanwhile, so that credit reaches it, and closes one whose
     client sent more than its window, or bytes after its `end` (1008).
   - A client has to read what the relay sends. Once more than 256 messages
@@ -189,8 +194,17 @@ Once connected:
     browsers do, meets this at most where its link is too slow for the
     relay's answers, and then only waits.
 - **Closing.** The client closes the WebSocket (1000): after an answer,
-  once both sides sent `end`, after `failed`, or when the guest's run
-  ends. The relay then ends its TCP stream after what the client sent.
+  once both sides sent `end`, after `failed`, or after the guest's run
+  ended. In that last case, and where the guest closed the connection with
+  the window full, the client first sends what still waits, as the credit
+  lets it. It gives up once 30 seconds pass without any credit, or 5 minutes
+  after the end of the run: with the rest unsent, it sends `end` for a
+  connection the guest closed, and closes the WebSocket after the run. So
+  neither tells that everything came, and a relay has to credit what it
+  wrote at least every 30 seconds while a peer goes on. Once the client
+  closed the WebSocket, the relay ends
+  its TCP stream after what the client sent, for which the peer has 60
+  seconds, and 30 seconds to end its side once it was sent all of it.
   - The relay leaves the closing to the client, so that nothing it sent
     races its close frame (WebKit has dropped such messages). It closes
     first only for a protocol error, a timeout (10 seconds without a
