@@ -165,6 +165,15 @@ mod linux {
         Some((count?, runs))
     }
 
+    /// The host's `fs.protected_hardlinks`, as the long-names case takes it
+    /// for its emulated side, whatever it is: read and never written.
+    fn protected_hardlinks() -> String {
+        let path = "/proc/sys/fs/protected_hardlinks";
+        let value = std::fs::read_to_string(path)
+            .unwrap_or_else(|error| panic!("the long-names case reads {path}: {error}"));
+        value.trim().to_owned()
+    }
+
     /// The host's `fs.protected_hardlinks`, `fs.protected_fifos`,
     /// `fs.protected_regular` and `fs.protected_symlinks`, as the
     /// protected-names case takes them for its emulated side. They are the
@@ -424,7 +433,9 @@ mod linux {
                 TIMEOUT
             };
             // Read before Linux's side runs, which gets no such argument.
-            let protected = (mode == "protected-names").then(protected_names);
+            let protected = (mode == "protected-names")
+                .then(protected_names)
+                .or_else(|| (mode == "long-names").then(protected_hardlinks));
             // A diagnosis, compared with nothing: whether the host's IPv6
             // neighbour table was forced to collect while Linux ran the case
             // whose own multicast neighbours that would delete.
@@ -1691,6 +1702,8 @@ mod linux {
         processes_listings => ("listings", "process"),
         processes_loadavg_running => ("loadavg-running", "process"),
         processes_lock_state => ("lock-state", "process"),
+        // Mounts file systems and changes IDs as root.
+        processes_long_names => ("long-names", "long-names", root),
         processes_long_waits => ("long-waits", "process"),
         // Becomes an unprivileged user, and its checks depend on CAP_SYS_RAWIO.
         processes_low_segment => ("low-segment", "process", root),
