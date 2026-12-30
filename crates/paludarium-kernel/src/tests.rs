@@ -7944,8 +7944,8 @@ mod io_uring {
 
     /// A ring of 4 entries with its rings and entries mapped: the
     /// descriptor and where both are.
-    struct Ring {
-        fd: u64,
+    pub(super) struct Ring {
+        pub(super) fd: u64,
         rings: u64,
         sqes: u64,
         array: u64,
@@ -7964,7 +7964,7 @@ mod io_uring {
         u32::from_le_bytes(b)
     }
 
-    fn ring(f: &mut Fixture) -> Ring {
+    pub(super) fn ring(f: &mut Fixture) -> Ring {
         let p = params(f, 0);
         let fd = f.ret(425, &[4, p]);
         assert!(fd < 1024, "{fd:#x}");
@@ -7980,7 +7980,7 @@ mod io_uring {
     }
 
     /// Puts an entry in slot `slot` and moves the tail past it.
-    fn push(f: &mut Fixture, r: &Ring, slot: u32, sqe: &[u8; 64]) {
+    pub(super) fn push(f: &mut Fixture, r: &Ring, slot: u32, sqe: &[u8; 64]) {
         f.mem
             .write(GuestAddr(r.sqes + 64 * u64::from(slot)), sqe)
             .unwrap();
@@ -7996,7 +7996,7 @@ mod io_uring {
             .unwrap();
     }
 
-    fn sqe(opcode: u8, user_data: u64) -> [u8; 64] {
+    pub(super) fn sqe(opcode: u8, user_data: u64) -> [u8; 64] {
         let mut sqe = [0; 64];
         sqe[0] = opcode;
         sqe[32..40].copy_from_slice(&user_data.to_le_bytes());
@@ -8004,7 +8004,7 @@ mod io_uring {
     }
 
     /// The completions not yet consumed, which it consumes.
-    fn reap(f: &mut Fixture, r: &Ring) -> Vec<(u64, i32)> {
+    pub(super) fn reap(f: &mut Fixture, r: &Ring) -> Vec<(u64, i32)> {
         let (mut head, tail) = (u32_at(f, r.rings + 8), u32_at(f, r.rings + 12));
         let mut out = Vec::new();
         while head != tail {
@@ -8022,7 +8022,6 @@ mod io_uring {
             .unwrap();
         out
     }
-
     #[test]
     fn mremap_neither_grows_nor_keeps_behind_a_ring() {
         let mut f = fixture();
@@ -20448,6 +20447,463 @@ mod inotify {
         // io_uring_enter.
         for number in [33, 304, 307, 426] {
             assert!(Holding::of_call(number).is_none());
+        }
+    }
+    /// A message queue tells its own watches and those of `/dev/mqueue` what a
+    /// file and its directory do, by `mq_open` and `mq_unlink` too: rows of the
+    /// guest `queue-events`.
+    #[test]
+    fn a_message_queue_tells_of_what_is_done_with_it() {
+        const O_CREAT: u64 = 0o100;
+        const O_TRUNC: u64 = 0o1000;
+        let mut f = fixture();
+        let own = f.ret(INIT1, &[IN_NONBLOCK]);
+        let above = f.ret(INIT1, &[IN_NONBLOCK]);
+        let directory = put(&f, DATA + 0x400, b"/dev/mqueue");
+        let path = put(&f, DATA + 0x500, b"/dev/mqueue/told");
+        let name = put(&f, DATA + 0x600, b"told");
+        assert_eq!(f.ret(ADD, &[above, directory, 0xfff]), 1);
+        let q = f.ret(240, &[name, 2 | O_CREAT, 0o600, 0]);
+        let told = |f: &mut Fixture, own: u64| {
+            let own: Vec<u32> = events(f, own).iter().map(|e| e.1).collect();
+            let above: Vec<u32> = events(f, above)
+                .iter()
+                .map(|e| {
+                    assert!(e.3 == b"told" || e.1 & 0x4000_0000 != 0, "{e:x?}");
+                    e.1
+                })
+                .collect();
+            (own, above)
+        };
+        assert_eq!(told(&mut f, own), (vec![], vec![0x100, 0x20]));
+        assert_eq!(f.ret(ADD, &[own, path, 0xfff]), 1);
+        let both = |masks: &[u32]| (masks.to_vec(), masks.to_vec());
+        // mq_open's O_TRUNC does nothing, open's comes after the open.
+        let fd = f.ret(240, &[name, 1 | O_TRUNC, 0, 0]);
+        assert_eq!(told(&mut f, own), both(&[0x20]));
+        f.ret(3, &[fd]);
+        assert_eq!(told(&mut f, own), both(&[0x8]));
+        let fd = f.ret(2, &[path, O_TRUNC, 0]);
+        assert_eq!(told(&mut f, own), both(&[0x20, 0x2]));
+        f.ret(3, &[fd]);
+        assert_eq!(told(&mut f, own), both(&[0x10]));
+        assert_eq!(f.ret(77, &[q, 80, 0]), 0);
+        assert_eq!(told(&mut f, own), both(&[0x2]));
+        // A message sent and taken is no event; reading the file is.
+        assert_eq!(f.ret(242, &[q, name, 1, 0, 0]), 0);
+        assert_eq!(told(&mut f, own), both(&[]));
+        assert!(f.ret(0, &[q, BUF, 64]) > 0);
+        assert_eq!(told(&mut f, own), both(&[0x1]));
+        for (call, args, mask) in [
+            (91, [q, 0o640, 0], 0x4),
+            (90, [path, 0o600, 0], 0x4),
+            (93, [q, 0, 0], 0x4),
+            (77, [q, 0, 0], 0x2),
+            (76, [path, 0, 0], 0x2),
+        ] {
+            assert_eq!(f.ret(call, &args), 0, "call {call}");
+            assert_eq!(told(&mut f, own), both(&[mask]), "call {call}");
+        }
+        assert_eq!(f.ret(93, &[q, u64::MAX, u64::MAX]), 0);
+        assert_eq!(told(&mut f, own), both(&[]));
+        // Unlinked, it still tells both, and ends with its last close.
+        assert_eq!(f.ret(241, &[name]), 0);
+        assert_eq!(told(&mut f, own), (vec![0x4], vec![0x200]));
+        assert_eq!(f.ret(91, &[q, 0o600]), 0);
+        assert_eq!(told(&mut f, own), both(&[0x4]));
+        assert_eq!(f.ret(3, &[q]), 0);
+        assert_eq!(told(&mut f, own), (vec![0x8, 0x400, 0x8000], vec![0x8]));
+        // A watch that asks for no unlinked file hears its end alone.
+        let q = f.ret(240, &[name, 2 | O_CREAT, 0o600, 0]);
+        assert_eq!(f.ret(ADD, &[own, path, 0x0400_0fff]), 2);
+        assert_eq!(f.ret(241, &[name]), 0);
+        assert_eq!(f.ret(3, &[q]), 0);
+        assert_eq!(told(&mut f, own).0, [0x4, 0x400, 0x8000]);
+        // The root is a directory of no other.
+        let fd = f.ret(2, &[directory, 0o200000, 0]);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0020]));
+        assert_eq!(f.ret(91, &[fd, 0o1777]), 0);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0004]));
+        assert_eq!(f.ret(3, &[fd]), 0);
+        assert_eq!(told(&mut f, own), (vec![], vec![0x4000_0010]));
+    }
+    /// One instance that watches a queue and its directory hears the end of an
+    /// unlinked queue before the directory loses its name, or at the last close.
+    #[test]
+    fn a_queue_nothing_has_open_ends_before_its_name_goes() {
+        let mut f = fixture();
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        let directory = put(&f, DATA + 0x400, b"/dev/mqueue");
+        let path = put(&f, DATA + 0x500, b"/dev/mqueue/told");
+        let name = put(&f, DATA + 0x600, b"told");
+        assert_eq!(f.ret(ADD, &[on, directory, 0xfff]), 1);
+        for (wd, by_path, open) in [(2, false, false), (3, true, false), (4, false, true)] {
+            let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+            assert_eq!(f.ret(ADD, &[on, path, 0xfff]), wd);
+            if !open {
+                assert_eq!(f.ret(3, &[q]), 0);
+            }
+            events(&mut f, on);
+            let gone = if by_path {
+                f.ret(87, &[path])
+            } else {
+                f.ret(241, &[name])
+            };
+            assert_eq!(gone, 0);
+            if open {
+                assert_eq!(f.ret(3, &[q]), 0);
+            }
+            let told: Vec<_> = events(&mut f, on).iter().map(|e| (e.0, e.1)).collect();
+            let wd = wd as i32;
+            let expected = if open {
+                vec![
+                    (wd, 0x4),
+                    (1, 0x200),
+                    (1, 0x8),
+                    (wd, 0x8),
+                    (wd, 0x400),
+                    (wd, 0x8000),
+                ]
+            } else {
+                vec![(wd, 0x4), (wd, 0x400), (wd, 0x8000), (1, 0x200)]
+            };
+            assert_eq!(told, expected, "{by_path} {open}");
+        }
+    }
+    /// A queue's watches hear of it by its path, wherever else its file system is
+    /// mounted for the caller; where it is not at its own place, only of the
+    /// reads by a descriptor that a path opened, and by the link of a descriptor
+    /// that `mq_open` opened of nothing (`limitations.md`).
+    #[test]
+    fn a_queue_tells_its_watches_wherever_it_is_mounted() {
+        // With folders mounted from the start too, which take the device
+        // numbers before it.
+        for (pivoted, folders) in [(false, 0), (true, 0), (false, 1), (true, 2)] {
+            let mut f = fixture();
+            if folders > 0 {
+                let own = paludarium_vfs::MemFs::new();
+                paludarium_vfs::HostFs::mkdir(&own, b"/tmp", 0o1777).unwrap();
+                let mut mounted = paludarium_vfs::MountedFs::new(own);
+                for i in 0..folders {
+                    let folder = Arc::new(paludarium_vfs::MemFs::new());
+                    mounted
+                        .mount(format!("/data{i}").into_bytes(), folder)
+                        .unwrap();
+                }
+                f.kernel.files.set_file_system(Arc::new(mounted));
+            }
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let paths = [
+                &b"/dev/mqueue"[..],
+                b"told",
+                b"tmpfs",
+                b"proc",
+                b"/tmp/new",
+                b"/tmp/new/queues",
+                b"/tmp/new/proc",
+                b"/tmp/new/old",
+                b"/old",
+                b"/",
+            ];
+            let at: Vec<u64> = (0..).map(|i| DATA + 0x400 + i * 0x20).take(10).collect();
+            for (at, path) in at.iter().zip(paths) {
+                put(&f, *at, path);
+            }
+            let [
+                directory,
+                name,
+                tmpfs,
+                proc,
+                new,
+                queues,
+                new_proc,
+                old,
+                gone,
+                root,
+            ] = at[..]
+            else {
+                unreachable!()
+            };
+            assert_eq!(f.ret(ADD, &[on, directory, 0xfff]), 1);
+            // CLONE_NEWNS, a bind mount elsewhere, and none at its own place
+            // in a new root.
+            assert_eq!(f.ret(83, &[new, 0o755]), 0);
+            assert_eq!(f.ret(272, &[0x20000]), 0);
+            assert_eq!(f.ret(165, &[0, root, 0, 1 << 14 | 1 << 18, 0]), 0);
+            assert_eq!(f.ret(165, &[tmpfs, new, tmpfs, 0, 0]), 0);
+            for path in [queues, new_proc, old] {
+                assert_eq!(f.ret(83, &[path, 0o755]), 0);
+            }
+            assert_eq!(f.ret(165, &[directory, queues, 0, 0x1000, 0]), 0);
+            assert_eq!(f.ret(165, &[proc, new_proc, proc, 0, 0]), 0);
+            let queues = if pivoted {
+                assert_eq!(f.ret(155, &[new, old]), 0);
+                assert_eq!(f.ret(80, &[root]), 0);
+                assert_eq!(f.ret(166, &[gone, 2]), 0);
+                "/queues"
+            } else {
+                "/tmp/new/queues"
+            };
+            // `F_NOTIFY` of the directory there, for `DN_CREATE`.
+            f.thread.state.signal_mask = 1 << 39;
+            let at = put(&f, DATA + 0x900, queues.as_bytes());
+            let held = f.ret(2, &[at, 0o200_000, 0]);
+            assert_eq!(f.ret(72, &[held, 10, 40]), 0);
+            assert_eq!(f.ret(72, &[held, 1026, 4]), 0);
+            // The directory's own open.
+            assert_eq!(events(&mut f, on).len(), 1, "{pivoted}");
+            // The first queue there is.
+            let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+            let signal = f.kernel.group.take_process_signal(1 << 39);
+            assert_eq!(signal.is_some(), !pivoted);
+            let masks = |f: &mut Fixture, on: u64| -> Vec<u32> {
+                events(f, on).iter().map(|e| e.1).collect()
+            };
+            assert_eq!(masks(&mut f, on), [0x100, 0x20], "{pivoted}");
+            for name in [format!("/proc/self/fd/{q}"), format!("{queues}/told")] {
+                for flags in [0o10_000_000, 0] {
+                    let case = format!("{name} {flags:o} {pivoted}");
+                    let at = put(&f, DATA + 0x900, name.as_bytes());
+                    let fd = f.ret(2, &[at, flags, 0]);
+                    let link = put(&f, DATA + 0x940, format!("/proc/self/fd/{fd}").as_bytes());
+                    let by_name = name.starts_with(queues);
+                    for watched in [at, link] {
+                        let one = f.ret(INIT1, &[IN_NONBLOCK]);
+                        assert_eq!(f.ret(ADD, &[one, watched, 0xfff]), 1);
+                        assert!(f.ret(17, &[q, BUF, 64, 0]) > 0);
+                        let read: &[u32] = &[0x1][..usize::from(by_name && !pivoted)];
+                        assert_eq!(masks(&mut f, one), read, "{case}");
+                        let opened = flags == 0;
+                        assert_eq!(f.ret(17, &[fd, BUF, 64, 0]) < 100, opened);
+                        let read: &[u32] = &[0x1][..usize::from(by_name && opened)];
+                        assert_eq!(masks(&mut f, one), read, "{case}");
+                        assert_eq!(f.ret(3, &[one]), 0);
+                    }
+                    assert_eq!(f.ret(3, &[fd]), 0);
+                }
+            }
+        }
+    }
+    /// A new root's own `/dev/mqueue` is a directory as any other by a symbolic
+    /// link to it or to a file in it. A watch by the link of a descriptor that
+    /// holds it hears nothing yet (`limitations.md`), of the queues neither.
+    #[test]
+    fn another_file_systems_mqueue_directory_is_its_own() {
+        let mut f = fixture();
+        let out = DATA + 0x800;
+        let call = |f: &mut Fixture, n: u64, a: &str, b: &str, rest: &[u64]| {
+            let a = put(f, DATA + 0x400, a.as_bytes());
+            let b = put(f, DATA + 0x500, b.as_bytes());
+            let got = f.ret(n, &[&[a, b][..], rest].concat());
+            assert_eq!(got, 0, "{n}");
+        };
+        let word = |f: &mut Fixture, n: u64, of: &str, at: u64| {
+            let of = put(f, DATA + 0x400, of.as_bytes());
+            if f.ret(n, &[of, out]) != 0 {
+                return u64::MAX;
+            }
+            let mut bytes = [0; 8];
+            f.mem.read(GuestAddr(out + at), &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        };
+        let make = |f: &mut Fixture, path: &str| {
+            let path = put(f, DATA + 0x400, path.as_bytes());
+            assert_eq!(f.ret(83, &[path, 0o755]), 0);
+        };
+        make(&mut f, "/tmp/new");
+        assert_eq!(f.ret(272, &[0x20000]), 0);
+        call(&mut f, 165, "none", "/", &[0, 1 << 14 | 1 << 18, 0]);
+        let kind = put(&f, DATA + 0x600, b"tmpfs");
+        call(&mut f, 165, "none", "/tmp/new", &[kind, 0, 0]);
+        for path in ["old", "proc", "dev", "dev/mqueue", "dev/mqueue/sub", "to"] {
+            make(&mut f, &format!("/tmp/new/{path}"));
+        }
+        let kind = put(&f, DATA + 0x600, b"proc");
+        call(&mut f, 165, "none", "/tmp/new/proc", &[kind, 0, 0]);
+        let file = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/g");
+        assert_eq!(f.ret(2, &[file, 0o101, 0o644]), 3);
+        assert_eq!(f.ret(3, &[3]), 0);
+        let fifo = put(&f, DATA + 0x400, b"/tmp/new/dev/mqueue/sub/x");
+        assert_eq!(f.ret(133, &[fifo, 0o10_644, 0]), 0);
+        call(&mut f, 88, "/dev/mqueue", "/tmp/new/l", &[]);
+        call(&mut f, 88, "/dev/mqueue/g", "/tmp/new/k", &[]);
+        call(&mut f, 88, "/dev", "/tmp/new/d", &[]);
+        call(&mut f, 155, "/tmp/new", "/tmp/new/old", &[]);
+        let root = put(&f, DATA + 0x400, b"/");
+        assert_eq!(f.ret(80, &[root]), 0);
+        let (device, fsid) = (word(&mut f, 4, "/", 0), word(&mut f, 137, "/", 56));
+        let mut wrong = Vec::new();
+        // By `/dev/mqueue` itself it is taken for the queues' (`limitations.md`).
+        for path in ["/l", "/d/mqueue", "/l/g", "/d/mqueue/g", "/k"] {
+            let of = [word(&mut f, 4, path, 0), word(&mut f, 137, path, 56)];
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let at = put(&f, DATA + 0x400, path.as_bytes());
+            let watch = f.ret(ADD, &[on, at, 0xfff]);
+            // By the way that comes to the file system itself.
+            let file = put(&f, DATA + 0x400, b"/l/g");
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0, "{path}");
+            let told: Vec<_> = events(&mut f, on).iter().map(|e| e.1).collect();
+            assert_eq!(f.ret(3, &[on]), 0);
+            if (of, watch, &told[..]) != ([device, fsid], 1, &[0x20, 0x10]) {
+                wrong.push((path, of, watch, told));
+            }
+        }
+        // By the link of a descriptor that holds one, its device is its own
+        // file system's, whose mark hears of it.
+        for (path, flags) in [("/l", 0), ("/l", 0o10_000_000), ("/d/mqueue", 0)] {
+            let at = put(&f, DATA + 0x400, path.as_bytes());
+            let held = f.ret(2, &[at, flags, 0]);
+            let link = format!("/proc/self/fd/{held}");
+            let of = word(&mut f, 4, &link, 0);
+            let at = put(&f, DATA + 0x400, link.as_bytes());
+            let group = f.ret(300, &[0x2, 0]);
+            let mark = f.ret(301, &[group, 0x101, 0x20, -100i64 as u64, at]);
+            let file = put(&f, DATA + 0x400, b"/l/g");
+            let fd = f.ret(2, &[file, 0, 0]);
+            assert_eq!(f.ret(3, &[fd]), 0, "{path}");
+            let heard = f.ret(0, &[group, BUF, 24]);
+            let on = f.ret(INIT1, &[IN_NONBLOCK]);
+            let at = put(&f, DATA + 0x400, link.as_bytes());
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), 1, "{path}");
+            let name = put(&f, DATA + 0x400, b"beside");
+            let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+            assert_eq!(f.ret(3, &[q]), 0);
+            assert_eq!(f.ret(241, &[name]), 0);
+            assert_eq!(events(&mut f, on), [], "{path} {flags:o}");
+            for fd in [group, held, on] {
+                assert_eq!(f.ret(3, &[fd]), 0);
+            }
+            assert_eq!((of, mark, heard), (device, 0, 24), "{path} {flags:o}");
+        }
+        assert!(wrong.is_empty(), "{device} {fsid}: {wrong:x?}");
+        // What is in it has a name: a link of it can be made, and a copy of its
+        // mount attached.
+        let fifo = put(&f, DATA + 0x400, b"/l/sub/x");
+        let held = f.ret(2, &[fifo, 0o10_000_000, 0]);
+        let link = put(&f, DATA + 0x400, format!("/proc/self/fd/{held}").as_bytes());
+        let new = put(&f, DATA + 0x500, b"/linked");
+        let here = -100i64 as u64;
+        assert_eq!(f.ret(265, &[here, link, here, new, 0x400]), 0);
+        let sub = put(&f, DATA + 0x400, b"/l/sub");
+        let held = f.ret(2, &[sub, 0, 0]);
+        let none = put(&f, DATA + 0x500, b"");
+        let tree = f.ret(428, &[held, none, 0x1000 | 1]);
+        assert!(tree < 1024, "{tree:x}");
+        let to = put(&f, DATA + 0x400, b"/to");
+        assert_eq!(f.ret(429, &[tree, none, here, to, 4]), 0);
+        assert_ne!(word(&mut f, 4, "/to/x", 0), u64::MAX);
+    }
+    /// A ring's read of a queue that `mq_open` opened tells nothing, as Linux has
+    /// it wait for a message first (`limitations.md`), nor does its copy or
+    /// `fallocate`; the read of one opened by its path is told of.
+    #[test]
+    fn a_ring_tells_nothing_of_a_queue_that_mq_open_opened() {
+        let mut f = fixture();
+        let r = super::io_uring::ring(&mut f);
+        let name = put(&f, DATA + 0x600, b"told");
+        let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let by_path = f.ret(2, &[path, 2, 0]);
+        let out = put(&f, DATA + 0x7c0, b"/tmp/out");
+        let out = f.ret(2, &[out, 0o102, 0o600]);
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(ADD, &[on, path, 0xfff]), 1);
+        for (fd, reads) in [(q, 0), (by_path, 1)] {
+            let entry = |code: u8, fd: u64, words: [u64; 3], from: u64| {
+                let mut entry = super::io_uring::sqe(code, 1);
+                entry[4..8].copy_from_slice(&(fd as u32).to_le_bytes());
+                for (at, word) in (8..).step_by(8).zip(words) {
+                    entry[at..at + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                entry[44..48].copy_from_slice(&(from as u32).to_le_bytes());
+                entry
+            };
+            // A `fallocate` of 3000 bytes, a copy of 10, and a read of 10.
+            for (entry, told) in [
+                (entry(17, fd, [0, 3000, 0], 0), 0),
+                (entry(65, out, [0, 0, 10], fd), 0),
+                (entry(22, fd, [0, BUF, 10], 0), reads),
+            ] {
+                super::io_uring::push(&mut f, &r, 0, &entry);
+                assert_eq!(f.ret(426, &[r.fd, 1, 1, 1, 0, 0]), 1);
+                let answers = super::io_uring::reap(&mut f, &r);
+                let refused = (entry[0], fd) == (65, by_path);
+                assert_eq!(answers[0].1 < 0, refused, "{answers:?}");
+                assert_eq!(events(&mut f, on).len(), told, "{fd} {}", entry[0]);
+            }
+        }
+    }
+    /// A call that Linux refuses of a queue tells nothing of one, though it is let
+    /// through here (`limitations.md`), however the queue was opened.
+    #[test]
+    fn a_queue_tells_nothing_of_a_call_it_has_no_operation_for() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
+        let directory = put(&f, DATA + 0x740, b"/dev/mqueue");
+        let q = f.ret(240, &[name, 0o102, 0o6666, 0]);
+        let by_path = f.ret(2, &[path, 2, 0]);
+        let ends = DATA + 0x780;
+        assert_eq!(f.ret(293, &[ends, 0o4000]), 0);
+        let mut pair = [0; 8];
+        f.mem.read(GuestAddr(ends), &mut pair).unwrap();
+        let pipe = u64::from(pair[4]);
+        let out = put(&f, DATA + 0x7c0, b"/tmp/out");
+        let out = f.ret(2, &[out, 0o102, 0o600]);
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        for at in [path, directory] {
+            assert!(f.ret(ADD, &[on, at, 0xfff]) < 3);
+        }
+        for (q, size) in [(q, 1000), (by_path, 2000)] {
+            assert_eq!(f.ret(91, &[q, 0o6666]), 0);
+            events(&mut f, on);
+            // Without CAP_FSETID the set-ID bits go.
+            assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+            f.ret(285, &[q, 0, 0, size]);
+            f.ret(285, &[q, 1, 0, size]);
+            assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+            for (n, args) in [
+                (40, [pipe, q, 0, 10, 0, 0]),
+                (275, [q, 0, pipe, 0, 10, 2]),
+                (326, [q, 0, out, 0, 10, 0]),
+            ] {
+                assert_eq!(f.ret(8, &[q, 0, 0]), 0);
+                // Nothing on the file system of one opened by its path takes a
+                // copy.
+                let moved = if (n, q) == (326, by_path) {
+                    errno(Errno(18))
+                } else {
+                    10
+                };
+                assert_eq!(f.ret(n, &args), moved, "{n}");
+            }
+            assert_eq!(events(&mut f, on), [], "{q}");
+            assert!(f.ret(17, &[q, BUF, 10, 0]) > 0);
+            assert_eq!(events(&mut f, on).len(), 2, "{q}");
+        }
+    }
+    /// A watch of a queue asks what a read of its file asks, by its path and by
+    /// the link of a descriptor that holds it.
+    #[test]
+    fn a_watch_of_a_queue_asks_for_its_mode() {
+        let mut f = fixture();
+        let name = put(&f, DATA + 0x600, b"told");
+        let q = f.ret(240, &[name, 0o102, 0o600, 0]);
+        let path = put(&f, DATA + 0x700, b"/dev/mqueue/told");
+        let link = put(&f, DATA + 0x780, format!("/proc/self/fd/{q}").as_bytes());
+        let on = f.ret(INIT1, &[IN_NONBLOCK]);
+        assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+        for at in [path, link] {
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), errno(Errno::EACCES));
+        }
+        assert_eq!(f.ret(117, &[u64::MAX, 0, u64::MAX]), 0);
+        assert_eq!(f.ret(91, &[q, 0o644]), 0);
+        assert_eq!(f.ret(117, &[u64::MAX, 1000, u64::MAX]), 0);
+        // Two watches yet, as the link's is by another device
+        // (`limitations.md`).
+        for (at, watch) in [(path, 1), (link, 2)] {
+            assert_eq!(f.ret(ADD, &[on, at, 0xfff]), watch);
         }
     }
     /// A system call holds the file another thread closes meanwhile: its read

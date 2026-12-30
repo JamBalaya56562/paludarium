@@ -158,6 +158,10 @@ pub struct Files {
     pub(crate) dev_nodes: Arc<crate::devices::Changes>,
     /// The queues `/dev/mqueue` shows, whose root a walk there searches.
     pub(crate) mqueue_root: crate::mqueue::Queues,
+    /// The device of the message queue file system as the machine made it at
+    /// its start, which the events of its files go by. It is the one a watch
+    /// finds wherever `/dev/mqueue` is still at its own place for the caller.
+    pub(crate) mqueue_device: u64,
     /// The modes and owners root gave `/proc`'s system-wide files, shared as
     /// `dev_nodes` is.
     pub(crate) proc_nodes: Arc<crate::proc_nodes::Nodes>,
@@ -387,7 +391,8 @@ fn dev_stat(nodes: &crate::devices::Changes, names: &paludarium_vfs::GeneratedBa
 /// ([`crate::sysfs`], which turns `aux_clocks` on and off), as Linux has
 /// them from start-up, whose files take their times from `host`'s realtime
 /// clock and charge their pages to `shmem_charges`. The machine's sysfs
-/// comes with it. `devpts` is on `/dev/pts`.
+/// comes with it. `devpts` is on `/dev/pts`. The last one is the device of the
+/// message queue file system in it.
 fn first_table(
     lower: &Arc<dyn FileSystem>,
     host: Option<&Arc<dyn paludarium_host::Host>>,
@@ -400,6 +405,7 @@ fn first_table(
     Arc<paludarium_vfs::MountTable>,
     Arc<crate::sysfs::SysFs>,
     Arc<crate::mounts::DevSuper>,
+    u64,
 ) {
     let table = paludarium_vfs::MountTable::new(&**lower);
     let clock: Arc<dyn Fn() -> Result<u64, Errno> + Send + Sync> = match host {
@@ -511,7 +517,8 @@ fn first_table(
         },
     );
     proc_super.set_device(namespaced.device(b"/proc"));
-    (table, sys, dev_super)
+    let mqueue_device = namespaced.device(b"/dev/mqueue");
+    (table, sys, dev_super, mqueue_device)
 }
 /// The machine's filesystem as a mount namespace's table shows it: the
 /// lower filesystem (its mounts from start-up), the table's view of it, and
@@ -612,7 +619,7 @@ impl Default for Files {
         let proc_super = Arc::default();
         let shmem_charges = paludarium_mmu::ShmemCharges::default();
         let aux_clocks = Arc::default();
-        let (first_mounts, sys, dev_super) = first_table(
+        let (first_mounts, sys, dev_super, mqueue_device) = first_table(
             &lower,
             None,
             &dev_names,
@@ -631,6 +638,7 @@ impl Default for Files {
             devpts,
             dev_nodes: Arc::default(),
             mqueue_root: crate::mqueue::Queues::default(),
+            mqueue_device,
             proc_nodes: Arc::default(),
             dev_names: paludarium_vfs::GeneratedBacking(dev_names),
             proc_super,
@@ -1268,7 +1276,7 @@ impl Files {
     pub(crate) fn set_file_system(&mut self, fs: Arc<dyn FileSystem>) {
         let dev_names = device_names(self.host.as_ref());
         self.proc_super = Arc::default();
-        let (table, sys, dev_super) = first_table(
+        let (table, sys, dev_super, mqueue_device) = first_table(
             &fs,
             self.host.as_ref(),
             &dev_names,
@@ -1279,6 +1287,7 @@ impl Files {
         );
         self.sys = sys;
         self.dev_super = dev_super;
+        self.mqueue_device = mqueue_device;
         self.dev_names = paludarium_vfs::GeneratedBacking(dev_names);
         let old = std::mem::replace(&mut self.first_mounts, table);
         released_to_notifiers(&self.first_mounts, &self.caches, &self.readiness);
@@ -2051,31 +2060,12 @@ impl Files {
         fds.insert(n, d);
         self.unreserve(n);
     }
-    /// [`Self::fill`] with a description opened as `path`.
-    pub(crate) fn fill_opened(
-        &self,
-        n: u32,
-        file: Arc<dyn FileHandle>,
-        path: Vec<u8>,
-        cloexec: bool,
-    ) {
-        self.fill(
-            n,
-            Descriptor {
-                shown: None,
-                proc_view: None,
-                keeps: None,
-                told: None,
-                opener: None,
-                mount_namespace: None,
-                file,
-                path,
-                cloexec,
-                opened: None,
-                listed: Arc::default(),
-                landlock: crate::landlock::FS,
-            },
-        );
+    /// [`Self::fill`] with the queue `file` that `mq_open` opened, whose
+    /// watches are told.
+    pub(crate) fn fill_queue(&self, n: u32, file: Arc<dyn FileHandle>) {
+        let mut d = Descriptor::unnamed(file, true);
+        d.told = crate::mqueue::opened(&*d.file);
+        self.fill(n, d);
     }
     /// `d`, with the keyrings of the thread these files are and their mount
     /// namespace if it is a new open file description
@@ -5203,7 +5193,7 @@ fn found(c: &Context<'_>, p: &Route, follow: bool) -> Result<(Named, Asked), Err
     };
     if let Some(d) = linked {
         enter_own(&d);
-        if d.told.is_none() && !is_namespace(&d) {
+        if (d.told.is_none() || crate::mqueue::is_its(&*d.file)) && !is_namespace(&d) {
             // An ordinary file, or one that its mode alone decides for.
             let asked = Asked {
                 entered: Ok(()),
@@ -7465,7 +7455,12 @@ pub(crate) fn fallocate_open(
         PUNCH_HOLE => locked(&d.file, || d.file.zero_range(offset as u64, len as u64))?,
         _ => return Err(EOPNOTSUPP),
     }
-    crate::permissions::remove_set_ids(&c.process.credentials, &*d.file);
+    let remove = || crate::permissions::remove_set_ids(&c.process.credentials, &*d.file);
+    match crate::mqueue::is_queue(&*d.file) {
+        // Linux refuses the call, and tells nothing ([`notify_moved`]).
+        true => crate::inotify::unnoticed(remove),
+        false => remove(),
+    };
     Ok(0)
 }
 /// `fallocate` of `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE` over
@@ -10805,7 +10800,7 @@ pub(crate) fn descriptor_device_in(fs: &dyn FileSystem, d: &Descriptor) -> u64 {
     if is_namespace(d) {
         return crate::namespaces::DEVICE;
     }
-    if let Some(told) = &d.told {
+    if let Some(told) = d.told.as_ref().filter(|_| !crate::mqueue::is_its(&*d.file)) {
         return told.device();
     }
     if !d.path.is_empty() {
@@ -11080,28 +11075,48 @@ fn accessed(c: &Context<'_>, n: u64, a: [u64; 6], result: &Result<u64, Errno>) {
         78 | 217 if result.is_ok() || *result == Err(Errno::EINVAL) => &[(a[0], ACCESS)],
         _ => &[],
     };
+    // `sendfile`, `splice`, `tee`, `copy_file_range` and `fallocate`.
+    let tell = match n {
+        40 | 275 | 276 | 285 | 326 => notify_moved,
+        _ => notify_open,
+    };
     for &(fd, mask) in events {
-        notify_descriptor(c, fd, mask);
+        with_descriptor(c, fd, |d| tell(c, d, mask));
     }
 }
-/// Tells the inotify watches of `mask` on the open file of descriptor `fd`
-/// (`fsnotify_file`). A pipe, a socket or another file no path opened has
-/// none, as Linux's pseudo files are `FMODE_NONOTIFY`.
-pub(crate) fn notify_descriptor(c: &Context<'_>, fd: u64, mask: u32) {
-    // The file the call held, though its descriptor is closed by now.
+/// [`notify_open`] for a call that Linux refuses of a message queue, which has
+/// no such file operation: nothing is told of one, though the call may be let
+/// through here (`limitations.md`).
+pub(crate) fn notify_moved(c: &Context<'_>, d: &Descriptor, mask: u32) {
+    if !crate::mqueue::is_queue(&*d.file) {
+        notify_open(c, d, mask);
+    }
+}
+/// Gives `tell` the open file of descriptor `fd`: the one the call held, though
+/// its descriptor is closed by now.
+fn with_descriptor(c: &Context<'_>, fd: u64, tell: impl FnOnce(&Descriptor)) {
     if let Some(d) = crate::made_events::held(fd as u32) {
-        notify_open(c, &d, mask);
+        tell(&d);
     } else if let Ok(d) = c.files.descriptor(fd) {
-        notify_open(c, &d, mask);
+        tell(&d);
     }
 }
-/// [`notify_descriptor`] of an open file held as `d`, which may be one no
-/// descriptor holds any more (a file `io_uring` registered).
+/// Tells the inotify watches of `mask` on the open file `d` (`fsnotify_file`),
+/// which may be one no descriptor holds any more (a file `io_uring`
+/// registered). A pipe, a socket or another file no path opened has none, as
+/// Linux's pseudo files are `FMODE_NONOTIFY`.
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
-    if let Some(told) = d.told.as_ref().filter(|_| d.file.flags() & O_PATH == 0) {
+    let queues = crate::mqueue::told_device(&*d.file);
+    // A queue at a place where watches do not find it by its own device is
+    // told of by its path, as another file.
+    let elsewhere = !d.path.is_empty() && queues.is_some_and(|own| own != descriptor_device(c, d));
+    let told = d.told.as_ref().filter(|_| !elsewhere);
+    if let Some(told) = told.filter(|_| d.file.flags() & O_PATH == 0) {
         told.tell(mask);
         // fanotify's groups hear of its reads and writes alone, by its path.
-        if let Ok(stat) = d.file.stat() {
+        if !d.path.is_empty()
+            && let Ok(stat) = d.file.stat()
+        {
             let fs = c.files.fs();
             c.files.caches.notify.fan_event(
                 (&**fs.whole(), &d.path, false),
@@ -11114,7 +11129,7 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
         return;
     }
     // One that never tells.
-    if tells_as_made(d).is_some() {
+    if queues.is_none() && tells_as_made(d).is_some() {
         return;
     }
     if d.path.is_empty() || d.file.flags() & O_PATH != 0 || d.file.notify_event(mask) {
@@ -14895,6 +14910,11 @@ fn made_opened(
 ) -> Option<Arc<dyn crate::made_events::Tell>> {
     use crate::made_events::Tell;
     const O_TRUNC: u32 = 0o1000;
+    if crate::mqueue::is_queue(&*d.file) {
+        return (flags & O_PATH == 0)
+            .then(|| crate::mqueue::opened(&*d.file))
+            .flatten();
+    }
     if tells_as_made(d) != Some(true) {
         return None;
     }
@@ -14907,8 +14927,7 @@ fn made_opened(
 }
 /// Whether `d`, if it is a file the kernel makes in `/proc` or `/dev`, tells
 /// watches of what is done with it: not a namespace's file nor a
-/// pseudo-terminal's master. None for any other file, and for one of the
-/// message queue file system, which is told of as others are.
+/// pseudo-terminal's master. None for any other file.
 fn tells_as_made(d: &Descriptor) -> Option<bool> {
     use crate::devices::Entry;
     if in_proc(&d.path) {
@@ -14918,7 +14937,7 @@ fn tells_as_made(d: &Descriptor) -> Option<bool> {
         return None;
     }
     match crate::devices::entry(&d.path)? {
-        Entry::Mqueue | Entry::Queue => None,
+        Entry::Mqueue | Entry::Queue => crate::mqueue::is_its(&*d.file).then_some(true),
         Entry::Ptmx { .. } => Some(false),
         _ => Some(true),
     }

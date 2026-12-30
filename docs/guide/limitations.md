@@ -2193,7 +2193,15 @@ still follow 7.0 and are moving to master
     `mkdir`, `mknod`, `symlink`, `link`, `rename`, `chmod`, `chown`,
     `utimensat` and `truncate` work as on Linux, but only on a path that names
     `/dev/mqueue` itself: one that reaches it through a symbolic link
-    elsewhere is looked up on the host. The first namespace's root has the
+    elsewhere is looked up on the host. A read of a queue's file that a
+    truncate made shorter than its status line ends there, where Linux gives the
+    whole line, and `sendfile`, `splice` and `fallocate` take a queue, as does a
+    `copy_file_range` from one that `mq_open` opened, where Linux refuses them; those calls tell no watch of the queue, nor
+    does a `read` or `pread` that so gives nothing. A read or write of one by a
+    ring completes at once, where Linux has it wait for a message or for room,
+    and a read by `io_submit` gives its bytes, where Linux refuses it (`EINVAL`);
+    of a queue that `mq_open` opened, neither tells a watch. These are in
+    progress. The first namespace's root has the
     host's boot time until a queue is made or unlinked there, where Linux's is
     when the kernel made it as it booted, a little later.
   - A `SIGEV_THREAD` cookie takes 960 bytes of its netlink socket's
@@ -2968,10 +2976,7 @@ still follow 7.0 and are moving to master
   descriptor where Linux's order follows the files' addresses, and numbers
   eventfds within the emulator, where Linux's `eventfd-id` counts the whole
   system's. Changes the host makes to a mounted directory are not seen, and
-  a descriptor's place does not follow them. Being implemented: most
-  events of the message queue file system do not come, where Linux tells a
-  queue's watch and its directory's of each queue made, opened (by `mq_open`
-  too), read, changed, closed and removed; a second
+  a descriptor's place does not follow them. Being implemented: a second
   `inotify_add_watch` of a file of `/proc/<pid>/net` gives the first watch
   again, where Linux, whose name leads to a new inode by then, makes another;
   the close of a pseudo-terminal's master, which takes the slave's name, tells
@@ -2981,13 +2986,19 @@ still follow 7.0 and are moving to master
   descriptor, where Linux's waits for the end of that too; a file of `/dev`
   opened by a bind mount after `pivot_root` to a root without that name has
   the device of the new root, so a watch by that place does not hear of one
-  opened before, as on Linux it does; when another thread closes a
+  opened before, as on Linux it does; a watch by such a place of
+  `/dev/mqueue` or a queue in it hears only of reads by a descriptor that a path
+  opened, and one by the link in `/proc/self/fd` of a descriptor that `mq_open`
+  opened, or that holds a new root's own `/dev/mqueue`, hears nothing; the end of an IPC
+  namespace does not tell the watches of its queues `IN_UNMOUNT`; when another thread closes a
   descriptor that a call still uses, the close is told as that call ends, as
   on Linux, for `read`, `readv`, `vmsplice` and the FIFOs and
   pseudo-terminals of `poll` and `select` alone, and for other calls as soon
-  as they let go of the file, and such a call's own event may be lost or go
+  as they let go of the file, or at once for `mq_timedsend` and
+  `mq_timedreceive`, and such a call's own event may be lost or go
   to the file that took the number;
-  and of the files the kernel makes in `/proc` and `/dev`, a `truncate` by a
+  and of the files the kernel makes in `/proc` and `/dev`, but for
+  `/dev/mqueue` and the queues in it, a `truncate` by a
   path and a change of the mode, the owner or the times tell no watch, where
   Linux tells the file's and its directory's (`IN_MODIFY`, `IN_ATTRIB`, or
   `IN_ACCESS` for the access time alone).
@@ -3106,8 +3117,9 @@ still follow 7.0 and are moving to master
 - **File leases, in part**: delegations (`F_GETDELEG` and `F_SETDELEG`) are
   `EINVAL`.
 - **fanotify, in part**: being implemented: of the files the kernel makes in
-  `/proc` and `/dev`, a group hears only of reads and writes, by a mark on the
-  file itself, and a group that reports descriptors gets `ENOENT` as it reads the
+  `/proc` and `/dev`, a group hears only of reads and writes, and of the end of
+  a message queue (`FAN_DELETE_SELF`), by a mark on the file itself, but not of a
+  read of a queue that `mq_open` opened, and a group that reports descriptors gets `ENOENT` as it reads the
   event, where Linux gives it the file. `FAN_PRE_ACCESS` is `EOPNOTSUPP` (no file system here
   allows it), and `FAN_FS_ERROR` never comes, as no file system here
   reports errors. Linux's ext4 reports them, and since 7.0 its XFS, Btrfs,
