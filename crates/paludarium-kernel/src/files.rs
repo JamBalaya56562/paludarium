@@ -5455,19 +5455,62 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
             stat = now;
             by_held = true;
         }
+        // Only `X_OK` and `W_OK` ask the mount of a mapping's file, and its
+        // mode with it: the range may be of another file than a moment ago.
+        if held.is_none()
+            && mode & 3 != 0
+            && Generated::of(&at).in_proc()
+            && let Some(d) = mapped_link(c, &at)?
+        {
+            stat = descriptor_stat(c, &d)?;
+            held = Some(d);
+            by_held = true;
+        }
     }
+    // A program's `exe` link asks as before: its file is opened by its path
+    // after the exec, so it may be on another mount than the program was run
+    // from (`limitations.md`).
+    let program = follow && leads_to_program(c, &at);
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
-    // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
+    // mount of the file a link of `/proc` leads to, not `/proc`'s.
     if mode & 1 != 0 && stat.mode & 0o170000 == 0o100000 {
-        let link = held.clone().filter(|_| follow);
-        let mounted_at = match link.map(|d| descriptor_followed(c.files, d)).transpose()? {
-            Some(Followed::Path { path, .. }) => path,
-            Some(Followed::File(d)) => Route::from_root(d.path),
-            None => at.clone(),
+        let refused = match &held {
+            Some(d) if program => {
+                let mounted_at = match descriptor_followed(c.files, d.clone())? {
+                    Followed::Path { path, .. } => path,
+                    Followed::File(d) => Route::from_root(d.path),
+                };
+                mount_says(c.files, &mounted_at, ST_NOEXEC)
+            }
+            Some(d) => runs_nothing(c.files, &*d.file, &Route::from_root(&d.path[..])),
+            None => mount_says(c.files, &at, ST_NOEXEC),
         };
-        if mount_says(c.files, &mounted_at, ST_NOEXEC) {
+        if refused {
             return Err(Errno::EACCES);
         }
+    }
+    // Writing on a read-only file system is refused before the mode is asked:
+    // the superblock of the mount the file was opened on, where it knows.
+    let superblock = match &held {
+        Some(d) if mode & 2 != 0 && !program => crate::permissions::held_superblock_read_only(d),
+        _ => None,
+    };
+    let kept = matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000);
+    match superblock {
+        Some(read_only) if read_only && kept => return Err(Errno(30)), // EROFS
+        Some(_) => {}
+        None if mode & 2 != 0 && !program && c.files.fs().any_read_only() => {
+            let named = match held.clone() {
+                Some(d) => Some(match descriptor_followed(c.files, d)? {
+                    Followed::Path { path, .. } => path,
+                    Followed::File(d) => Route::from_root(d.path),
+                }),
+                None => None,
+            };
+            let named = named.as_ref().unwrap_or(&at);
+            crate::permissions::superblock_writable(c.files, named, follow, &stat)?;
+        }
+        None => {}
     }
     // A process's own directory asks its permission whatever the mode, an
     // existence check too.
@@ -5494,16 +5537,31 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        // The mount it was opened on, not that of the link, when its own
-        // status was asked. A program's `exe` link asks the link's mount yet
-        // (`limitations.md`).
-        let program = follow && leads_to_program(c, &at);
         match held.as_ref().filter(|_| by_held && !program) {
             Some(d) => crate::permissions::want_write_opened(c.files, d)?,
             None => crate::permissions::want_write(c.files, &at, follow)?,
         }
     }
     Ok(0)
+}
+/// The file of the mapping that the link of `map_files` at `path` leads to,
+/// for a caller that may follow it, to ask its mount: none for another path,
+/// and for a mapping whose file is on no mount of a namespace (a memfd),
+/// whose name is no path's.
+fn mapped_link(c: &Context<'_>, path: &[u8]) -> Result<Option<Descriptor>, Errno> {
+    let Some(path) = task_path(c, path) else {
+        return Ok(None);
+    };
+    let crate::proc::TaskEntry::MappedFile(start, end) = path.entry else {
+        return Ok(None);
+    };
+    let task = tasks::find(c, &path)?;
+    tasks::check(c, &task, path.entry)?;
+    tasks::may_follow_mapped(c)?;
+    // The mapping and its file of one look: a second one may find another
+    // file there. Where there is none any more, the link's own answer stands.
+    let d = tasks::mapped_file_at(&task, start, end);
+    Ok(d.filter(|d| d.file.mount_flags().is_some()))
 }
 /// What `statfs` reports for a pipe, a socket, /proc or a terminal: an
 /// empty pseudo filesystem of type `kind`, with the page as its block, as
@@ -10600,7 +10658,7 @@ fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, E
 /// now. Two that it did not find still are: the program of an `exe` link, as
 /// one that holds no file is not found either, and a descriptor of a thread
 /// with a table of its own whose process's first thread ends just then. For a
-/// call other than `statfs` every link not found is, as before.
+/// call other than `statfs` every link not found is looked up again.
 fn looked_statfs(
     c: &Context<'_>,
     p: &Route,
@@ -13042,6 +13100,9 @@ impl FileHandle for LinkPath {
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        self.itself.as_ref()?.mount_superblock_read_only()
+    }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.itself.as_ref()?.mount_statfs()
     }
@@ -13229,6 +13290,12 @@ impl FileHandle for PathOnly {
     fn mount_flags(&self) -> Option<u32> {
         match &self.file {
             Shown::File(file) => file.mount_flags(),
+            Shown::Node(..) => None,
+        }
+    }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        match &self.file {
+            Shown::File(file) => file.mount_superblock_read_only(),
             Shown::Node(..) => None,
         }
     }
@@ -13430,6 +13497,9 @@ impl FileHandle for DetachedRoot {
     }
     fn mount_flags(&self) -> Option<u32> {
         self.mount().map(paludarium_vfs::HeldMount::flags)
+    }
+    fn mount_superblock_read_only(&self) -> Option<bool> {
+        Some(self.mount()?.read_only().superblock)
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         self.mount().map(paludarium_vfs::HeldMount::statfs)

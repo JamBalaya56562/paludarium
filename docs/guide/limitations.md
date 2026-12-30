@@ -2562,14 +2562,24 @@ still follow 7.0 and are moving to master
   a terminal's name can still be unmounted by that name once the terminal's
   master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
   the devpts below stays in use (`EBUSY`). These are being implemented.
-  A change of the extended attributes, `truncate`, `access` with `X_OK` or an
-  exec by a link in `/proc/self/fd` to a file that still has a name there finds
-  the mount by the path the file was opened at, or by where it now is, so a
-  remount or a mount on that path since the open counts, where Linux's keep the
-  file's own mount. The kernel's own files are asked by the mount they were
-  opened on: those of `/proc` and `/dev` for the extended attributes, and
-  those of `/proc` for `truncate`, but for a message queue, an `fdinfo` file
-  and a thread's `comm`, which still go by the path.
+  A descriptor that an open through the `cwd` or `root` link of a process's
+  `/proc` directory gives is on the mount its path names now, where on Linux
+  it is on the mount that directory is on: so with another mount on that
+  place since, or for a process in another mount namespace, a call by the
+  descriptor asks another mount. `access` with `W_OK` by the `cwd` or `root`
+  link itself never finds a mount read-only (`EROFS`), where Linux asks the
+  mount the directory is on. `access` with `X_OK` by the `map_files` link of
+  a memfd that may be run is `EACCES`, where Linux allows it: such a
+  mapping's file is on no mount here, so the mount of `/proc` is asked. These
+  are being implemented.
+  A change of the extended attributes, `truncate` or an exec by a link in
+  `/proc/self/fd` to a file that still has a name there finds the mount by the
+  path the file was opened at, or by where it now is, so a remount or a mount on
+  that path since the open counts, where Linux's keep the file's own mount. The
+  kernel's own files are asked by the mount they were opened on: those of
+  `/proc` and `/dev` for the extended attributes, and those of `/proc` for
+  `truncate`, but for a message queue, an `fdinfo` file and a thread's `comm`,
+  which still go by the path.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
