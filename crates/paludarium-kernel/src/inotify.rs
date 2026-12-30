@@ -1289,6 +1289,17 @@ pub(crate) struct Instance {
 /// holds, whose `Send` the compiler would otherwise follow too deep.
 type Signal = Arc<dyn Fn(FileOwner) + Send + Sync>;
 impl Instance {
+    /// Queues an event of no watch, for a test.
+    #[cfg(test)]
+    pub(crate) fn overflows(&self) {
+        self.queue().events.push_back(Event {
+            wd: -1,
+            mask: Q_OVERFLOW,
+            cookie: 0,
+            name: Vec::new(),
+        });
+        self.hub.changed();
+    }
     fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1708,7 +1719,7 @@ fn read_events(
     writable: usize,
     nowait: bool,
 ) -> Result<usize, Errno> {
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         let mut queue = instance.queue();
@@ -1756,8 +1767,7 @@ fn read_events(
         if crate::events::signalled(c) {
             return Err(Errno(4));
         }
-        crate::events::wait(c, ticket, None)?;
-        slept.waited();
+        slept.wait(c, ticket, None)?;
     }
 }
 

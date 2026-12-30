@@ -288,6 +288,7 @@ fn read_signals(
         return Err(Errno::EINVAL);
     }
     let mut taken = 0;
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     while taken < records {
         // Again each time, as the actions may change while it waits.
         let immutable = signals::immutable_set(
@@ -307,13 +308,14 @@ fn read_signals(
         if taken != 0 {
             break;
         }
+        slept.nothing(c)?;
         if nowait || file.flags.load(Ordering::SeqCst) & NONBLOCK != 0 {
             return Err(Errno::EAGAIN);
         }
         if crate::events::signalled(c) {
             return Err(Errno(4));
         }
-        crate::events::wait(c, ticket, None)?;
+        slept.wait(c, ticket, None)?;
     }
     observe(c.process, c.inbox, c.group);
     Ok(taken * RECORD)

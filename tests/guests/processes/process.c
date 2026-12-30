@@ -45319,9 +45319,10 @@ static void procm_unnamed(const char *dir) {
 static void procm_flagged_times(void) {
     char dir[] = "/tmp/proc-mount-times-XXXXXX", path[300];
     if (!mkdtemp(dir)) exit(cut_short(__LINE__));
-    printf("times: mount=%d\n", procm_result(mount("tmpfs", dir, "tmpfs", 0, NULL)));
+    if (mount("tmpfs", dir, "tmpfs", 0, NULL)) exit(cut_short(__LINE__));
     snprintf(path, sizeof path, "%s/f", dir);
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) exit(cut_short(__LINE__));
     static const unsigned flags[] = {0, 0x10, 0x20, 0x40};
     static const long at[] = {UTIME_NOW, UTIME_OMIT, 5};
     static const char *const says[] = {"now", "left out", "given"};
@@ -45333,8 +45334,9 @@ static void procm_flagged_times(void) {
         for (int i = 0; i < 9; i++) {
             const struct timespec times[2] = {{1, at[i / 3]}, {2, at[i % 3]}};
             printf(" %s, %s:", says[i / 3], says[i % 3]);
-            printf(" %d", procm_result(utimensat(AT_FDCWD, path, times, 0)));
-            printf(" %d\n", procm_result(futimens(fd, times)));
+            /* Not by the library, which may give none for both now. */
+            printf(" %d", procm_result(syscall(SYS_utimensat, AT_FDCWD, path, times, 0)));
+            printf(" %d\n", procm_result(syscall(SYS_utimensat, fd, NULL, times, 0)));
         }
     }
     unsigned none = 0;
@@ -49340,6 +49342,62 @@ static int slashes_case(void) {
     return 1;
 }
 
+/* A connect, receive, send and accept with a time limit that a signal ends,
+   each EINTR though the signal has SA_RESTART: a stream's connect to a listener
+   with no room, TCP on the loopback of a network namespace of its own, and an
+   accept of either kind. */
+static int socket_timeouts_ended_case(void) {
+    struct ifreq lo = {.ifr_name = "lo", .ifr_flags = IFF_UP};
+    int up;
+    if (unshare(CLONE_NEWNET) || (up = socket(AF_INET, SOCK_DGRAM, 0)) < 0 || ioctl(up, SIOCSIFFLAGS, &lo))
+        return cut_short(__LINE__);
+    struct sigaction sa = {.sa_handler = interrupted, .sa_flags = SA_RESTART};
+    if (sigaction(SIGALRM, &sa, NULL)) return cut_short(__LINE__);
+    struct sockaddr_un at = {.sun_family = AF_UNIX};
+    snprintf(at.sun_path + 1, sizeof at.sun_path - 1, "socket-timeouts-%d", (int)getpid());
+    struct sockaddr_in to = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t length = sizeof to;
+    int listener = socket(AF_UNIX, SOCK_STREAM, 0), first = socket(AF_UNIX, SOCK_STREAM, 0);
+    int late = socket(AF_UNIX, SOCK_STREAM, 0), tcp = socket(AF_INET, SOCK_STREAM, 0);
+    int one = socket(AF_INET, SOCK_STREAM, 0);
+    int quiet = socket(AF_UNIX, SOCK_STREAM, 0), tcp_quiet = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(listener, (void *)&at, sizeof at) || listen(listener, 0) || connect(first, (void *)&at, sizeof at) ||
+        bind(tcp, (void *)&to, sizeof to) || listen(tcp, 1) || getsockname(tcp, (void *)&to, &length) ||
+        connect(one, (void *)&to, sizeof to))
+        return cut_short(__LINE__);
+    const struct timeval limit = {2, 0};
+    if (setsockopt(late, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) ||
+        setsockopt(one, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) ||
+        setsockopt(one, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit) ||
+        setsockopt(quiet, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit) ||
+        setsockopt(tcp_quiet, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit))
+        return cut_short(__LINE__);
+    at.sun_path[1] = 'q';
+    to.sin_port = 0;
+    if (bind(quiet, (void *)&at, sizeof at) || listen(quiet, 1) || bind(tcp_quiet, (void *)&to, sizeof to) ||
+        listen(tcp_quiet, 1))
+        return cut_short(__LINE__);
+    at.sun_path[1] = 's';
+    for (int call = 0; call < 5; call++) {
+        static const char *const says[] = {"connect", "TCP recv", "TCP send", "accept", "TCP accept"};
+        static char lots[1 << 20];
+        char byte;
+        /* An acknowledgement may still make room after the send that found none. */
+        for (int full = 0; call == 2 && full < 10; full++) {
+            while (send(one, lots, sizeof lots, MSG_DONTWAIT) > 0) full = 0;
+            usleep(10000);
+        }
+        const struct itimerval it = {{0, 0}, {0, 100000}};
+        setitimer(ITIMER_REAL, &it, NULL);
+        errno = 0;
+        long n = call == 0   ? connect(late, (void *)&at, sizeof at)
+                 : call == 1 ? recv(one, &byte, 1, 0)
+                 : call == 2 ? send(one, lots, sizeof lots, 0)
+                             : accept(call == 3 ? quiet : tcp_quiet, NULL, NULL);
+        printf("%s=%ld errno=%d\n", says[call], n, n < 0 ? errno : 0);
+    }
+    return 0;
+}
 int main(int argc, char **argv) {
     if (getenv("PALUDARIUM_EMPTY_ARGV")) return exec_arguments_empty(argc, argv);
     if (argc >= 1 && !strncmp(argv[0], "./interp", 8)) return script_show(argc, argv);
@@ -56475,6 +56533,7 @@ int main(int argc, char **argv) {
 #undef RESTART_CASE
         return 0;
     }
+    if (!strcmp(mode, "socket-timeouts-ended")) return whole(socket_timeouts_ended_case);
     if (!strcmp(mode, "socket-timeouts")) {
         /* SO_RCVTIMEO and SO_SNDTIMEO: kept in ticks, a zero timeval waits
            for ever and a negative one not at all; a blocking call that

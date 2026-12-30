@@ -1066,6 +1066,18 @@ impl UnixSocket {
     pub(crate) fn cookie(&self) -> u64 {
         *self.cookie.get_or_init(crate::sockets::new_cookie)
     }
+    /// Takes back the first connection waiting, for a test to give again.
+    #[cfg(test)]
+    pub(crate) fn hold_back(&self) -> Box<dyn FnOnce() + Send> {
+        let child = self.lock().listen.as_mut().unwrap().queue.pop_front();
+        let listener = self.this.upgrade().unwrap();
+        Box::new(move || {
+            let mut s = listener.lock();
+            s.listen.as_mut().unwrap().queue.extend(child);
+            drop(s);
+            listener.hub.changed();
+        })
+    }
     /// `accept`, as Linux's `unix_accept`: `EINVAL` unless listening, then
     /// the first connection waiting, or `EAGAIN` when none does and the
     /// socket is nonblocking or `nowait` (as [`Self::connect`]), or once
@@ -1073,7 +1085,9 @@ impl UnixSocket {
     fn accept(&self, c: &mut Context<'_>, nowait: bool) -> Result<Arc<Self>, Errno> {
         let file: Arc<dyn FileHandle> = self.this.upgrade().ok_or(Errno::EBADF)? as _;
         let wait = crate::sockets::deadline(c, &file, true)?;
-        let mut slept = crate::waits::Slept::default();
+        let mut slept = crate::waits::Slept::default()
+            .looks_again(true)
+            .timed(!wait.forever());
         loop {
             let ticket = c.files.readiness.token.value();
             let look = || match &self.lock().listen {
@@ -1096,14 +1110,14 @@ impl UnixSocket {
                 child.end.set_embryo(false);
                 return Ok(child);
             }
+            slept.nothing(c)?;
             if nowait || self.flags() & NONBLOCK != 0 {
                 return Err(Errno::EAGAIN);
             }
             let Some(deadline) = wait.deadline(c)? else {
                 return Err(Errno::EAGAIN);
             };
-            crate::events::wait(c, ticket, deadline)?;
-            slept.waited();
+            slept.wait(c, ticket, deadline)?;
         }
     }
 }

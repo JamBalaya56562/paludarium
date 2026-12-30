@@ -1591,8 +1591,9 @@ still follow 7.0 and are moving to master
   how it grows; the amounts are those Linux 7.4 gave in one run of the
   differential tests on it. The elements are not taken from
   the machine until they are written: no memory cgroup is charged, and
-  only a map larger than the machine's 4 GiB is `ENOMEM`, where Linux may
-  also run out of the memory it really has. A preallocated hash counts a
+  making a map is `ENOMEM` only for one larger than the machine's 4 GiB,
+  where Linux may also run out of the memory it really has. A lookup or an
+  update is `ENOMEM` where the host has no memory for a copy of the value. A preallocated hash counts a
   spare element for each CPU of the host, where Linux counts the possible
   CPUs, which may be more. `BPF_F_RDONLY` with `BPF_F_WRONLY` is refused
   once the map is made, as Linux master does (the test machines' Linux 7.0
@@ -2279,12 +2280,13 @@ still follow 7.0 and are moving to master
   after it, is mostly `ENOENT`, where Linux goes on from the directory. From
   the descriptor of a directory that another file system covers now, `.` and
   any other path go on from what is at the directory's path. So they do from
-  one opened through a proc file system mounted elsewhere, or through a bind
-  mount of the kernel's `/proc` or `/dev`, once that mount was taken away. And an
-  open of `/proc` with a tmpfs, a sysfs or a directory mounted on it opens the
-  kernel's own directory, and one of another process's `fd` directory in `/proc`
-  with `/.` after it does not ask for the permission to search that directory.
-  All are being implemented.
+  one opened through a proc file system or a devtmpfs mounted elsewhere, or
+  through a bind mount of the kernel's `/proc` or `/dev`, once that mount was
+  taken away. From one in a proc file system that was mounted on `/proc` itself,
+  `..` then leads out of it, to what is in `/`. And an open of `/proc` with a
+  tmpfs, a sysfs or a directory mounted on it opens the kernel's own directory,
+  and one of another process's `fd` directory in `/proc` with `/.` after it does
+  not ask for the permission to search that directory. All are being implemented.
 - **Where an unnamed file is made**: an `open` with `O_TMPFILE` looks for its
   directory by path once more. It makes no file, mostly with `EOPNOTSUPP` or
   `ENOENT`, by a symbolic link that leads through a link in `/proc` to a
@@ -2843,17 +2845,37 @@ still follow 7.0 and are moving to master
   100,000 instructions: usually within a few milliseconds, but up to about a
   second in a loop of long repeated string instructions that the native JIT
   runs, where a step counts as one instruction.
-- **A signal right after what a call waits for**: a blocked call that finds
-  both as it runs again may do its work here, or give `EINTR` and leave what it
-  waited for to the next call. On Linux the kind of call decides. These were
-  compared with it. They do their work: a read of a pipe, TCP, UDP, an
-  `AF_UNIX` datagram socket, a terminal, inotify, fanotify, an eventfd, a
-  timerfd or a signalfd, an `accept`, a `splice` from a pipe, and a write to a
-  pipe, an eventfd or an `AF_UNIX` stream. These give `EINTR`: a read of an
-  `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room, and a
-  write to TCP or a terminal. No other call was compared, such as `poll`,
-  `select` or `epoll_wait`, a `tee`, a `splice` that waits for room, or a read
-  of a netlink or sequenced-packet socket. Linux's order is being implemented.
+- **A signal that comes with what a call waits for, in part**: on Linux the kind
+  of call decides which of the two it answers. These take or give what they
+  waited for here too, as compared with Linux 7.4: a read of a pipe, TCP, UDP,
+  an `AF_UNIX` datagram or sequenced-packet socket, a terminal, inotify,
+  fanotify, an eventfd, a timerfd or a signalfd, an `accept`, a `splice`, `tee`,
+  `vmsplice` or `sendfile` that waits for a pipe, `poll`, `select` and
+  `epoll_wait`, `msgrcv`, `semop`, `mq_receive` and `mq_send`, and a write to a
+  pipe, an eventfd or an `AF_UNIX` stream. Five kinds give `EINTR` on Linux: a
+  read of an `AF_UNIX` stream, a `connect` to an `AF_UNIX` listener without room,
+  a `msgsnd`, and a write to TCP or a terminal. Here they may do their work
+  instead, and `SA_RESTART` does not make such a `connect` again, which on Linux
+  it does where the socket has no time limit. Both are being implemented. A read
+  of the guest's standard input gives `EINTR` here where a signal ends its wait,
+  also if input came with it, which stays for the next read: on Linux a pipe or
+  a terminal there gives the input. Other calls give `EINTR` as a signal ends
+  their wait, or do their work if they had woken before it, and were not
+  compared: such as a send of an `AF_UNIX` datagram, a TCP `connect`, a read or
+  write of a netlink socket, a write to the guest's standard output, a read of a
+  userfaultfd, an open of a FIFO, and a file lock.
+- **A signal that comes as a call's own time is up**: calls with a time limit
+  give `EINTR` here, but for a sleep on a CPU clock, which gives 0. On Linux 7.4 a receive from an `AF_UNIX` datagram or sequenced-packet
+  socket, TCP or UDP, an `accept` and a stream write of an `AF_UNIX` socket, all
+  with a time limit of the socket, and a `semtimedop` give `EAGAIN`, and an
+  `epoll_wait` gives 0. This is being implemented. A terminal read with `VTIME`,
+  a futex wait, `rt_sigtimedwait` and a sleep were not compared.
+- **`O_NONBLOCK` set while a call waits**: most blocked calls on a file or socket
+  look at the flag every 10 ms here, and end once it is set, mostly with
+  `EAGAIN`, as reads, writes, `accept` and `connect` do. On Linux time alone does
+  not make them look. With a signal, on Linux 7.4 a write to a pipe and a read of
+  a terminal, inotify or fanotify looked at the flag again and gave `EAGAIN`, and
+  the other kinds compared gave `EINTR`. This is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -3011,9 +3033,11 @@ still follow 7.0 and are moving to master
   others of the calls named first wake with all that wait; a wakeup counts
   whoever gets what came. Here any of the tasks that wait may get it, and the
   wakeup of a call that got nothing may not count. For that read, write or
-  `accept` it never does: where the task waited alone and one that never waited
-  took what came, Linux 7.4 makes the task wait for one more period the next
-  time something comes, and here it goes at once.
+  `accept` it does not, unless the task's attributes change as it waits: where
+  it waited alone and one that never waited took what came, Linux 7.4 makes the
+  task wait for one more period for what comes past its new deadline, and here
+  it goes at once. A `tee` that waited may also return 0 here, where another
+  task takes the bytes while it waits for its next period.
 - **Priority-inheritance futexes**: the locks and unlocks work (see
   Features), with these differences from Linux:
   - The raised priority shows only in `/proc/<pid>/stat`: the emulator

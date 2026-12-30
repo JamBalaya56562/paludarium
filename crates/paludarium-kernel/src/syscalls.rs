@@ -2458,6 +2458,7 @@ fn wait_ready(
     // Whether `before` holds what it went to sleep with.
     let mut asleep = false;
     let mut first = true;
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         // Sample the ticket and the generations before inspecting readiness,
         // so no change is lost.
@@ -2485,14 +2486,18 @@ fn wait_ready(
         let past = |c: &Context<'_>| {
             deadline.is_some_and(|end| c.host.clock(ClockId::Monotonic).is_ok_and(|now| now >= end))
         };
-        // Once its time is out it looks at all of them a last time, as
-        // `do_poll` and `do_select` do before they give up.
-        if !quiet || past(c) {
+        // Once a signal came or its time is out it looks at all of them a
+        // last time, as `do_poll` and `do_select` do before they give up.
+        if !quiet || slept.ended() || past(c) {
             #[cfg(test)]
             LOOKS.set(LOOKS.get() + 1);
             let ready = check(c)?;
-            if ready != 0 || past(c) {
+            if ready != 0 {
                 return Ok(ready);
+            }
+            slept.nothing(c)?;
+            if past(c) {
+                return Ok(0);
             }
             if std::mem::take(&mut first) && keyed {
                 make_room(&mut before, now.len())?;
@@ -2506,7 +2511,7 @@ fn wait_ready(
         }
         // The wait is on the files of the first look.
         look.end(looked_first);
-        crate::events::wait(c, ticket, deadline)?;
+        slept.wait(c, ticket, deadline)?;
     }
 }
 

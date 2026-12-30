@@ -9881,7 +9881,7 @@ pub(crate) fn wait_for_read_until<T>(
     wait: crate::sockets::Wait,
     mut read: impl FnMut() -> Result<T, Errno>,
 ) -> Result<T, Errno> {
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
         match slept.attempt(c.host, || crate::sockets::look(file, true), &mut read) {
@@ -9889,19 +9889,15 @@ pub(crate) fn wait_for_read_until<T>(
                 if e == Errno::EAGAIN
                     && !dontwait
                     && file.readiness().is_ok()
-                    && file.flags() & crate::events::NONBLOCK == 0 =>
+                    && (slept.ended() || file.flags() & crate::events::NONBLOCK == 0) =>
             {
+                slept.nothing(c)?;
                 let deadline = wait.deadline(c)?.ok_or(Errno::EAGAIN)?;
                 crate::sockets::wait_data(file, true);
-                let waited = crate::events::wait(c, ticket, deadline);
+                slept = slept.looks_again(crate::sockets::looks_before_signals(file, true));
+                let waited = slept.wait(c, ticket, deadline);
                 crate::sockets::wait_data(file, false);
-                if let Err(e) = waited {
-                    if !wait.forever() {
-                        c.process.restart = None;
-                    }
-                    return Err(e);
-                }
-                slept.waited();
+                waited?;
             }
             result => {
                 slept.over(c.host);
@@ -12654,10 +12650,13 @@ pub(crate) fn write_total(
     let wait = crate::sockets::deadline(c, file, false)?;
     let mut done = 0;
     let mut blocked = false;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().timed(!wait.forever());
     loop {
         let ticket = c.files.readiness.token.value();
         let nonblocking = dontwait || file.flags() & crate::events::NONBLOCK != 0;
+        // Of these only a pipe's looks at `O_NONBLOCK` again as it wakes, and
+        // before the signal (`pipe_write`).
+        let nonblocking = nonblocking && (!slept.ended() || crate::sockets::is_pipe(file));
         let look = || crate::sockets::look(file, false);
         let result = slept.attempt(c.host, look, || write(c, done));
         // A pipe write that finds the pipe full signals its reader before it
@@ -12679,35 +12678,35 @@ pub(crate) fn write_total(
                 // Read at once, as another thread's send on the socket may
                 // change it while this one waits.
                 let out_of_room = crate::sockets::out_of_room(file);
+                let ended = |e| if done != 0 { Ok(done as u64) } else { Err(e) };
+                if let Err(e) = slept.nothing(c) {
+                    return ended(e);
+                }
                 let deadline = match wait.deadline(c)? {
                     Some(deadline) => deadline,
                     None if done != 0 => return Ok(done as u64),
                     None => return Err(Errno::EAGAIN),
                 };
-                if let Err(e) = crate::events::wait(c, ticket, deadline) {
-                    if !wait.forever() {
-                        c.process.restart = None;
-                    }
-                    return if done != 0 { Ok(done as u64) } else { Err(e) };
+                slept = slept.looks_again(crate::sockets::looks_before_signals(file, false));
+                if let Err(e) = slept.wait(c, ticket, deadline) {
+                    return ended(e);
                 }
-                slept.waited();
                 // A datagram sender with no room sleeps on until a quarter
                 // of its send buffer is free, or its time is up, when it
-                // looks once more, as Linux's `sock_alloc_send_pskb` does.
+                // looks once more, as Linux's `sock_alloc_send_pskb` does. So
+                // does a stream's, which a signal wakes too: any room will do
+                // for it then.
                 if out_of_room {
                     loop {
                         let ticket = c.files.readiness.token.value();
-                        if !crate::sockets::sleeps_for_room(file) {
+                        if slept.ended() || !crate::sockets::sleeps_for_room(file) {
                             break;
                         }
                         let Some(deadline) = wait.deadline(c)? else {
                             break;
                         };
-                        if let Err(e) = crate::events::wait(c, ticket, deadline) {
-                            if !wait.forever() {
-                                c.process.restart = None;
-                            }
-                            return if done != 0 { Ok(done as u64) } else { Err(e) };
+                        if let Err(e) = slept.wait(c, ticket, deadline) {
+                            return ended(e);
                         }
                     }
                     // Its `EPIPE` raises no SIGPIPE, even on a stream.
@@ -16085,11 +16084,11 @@ fn task_link(c: &Context<'_>, path: &[u8]) -> Result<Vec<u8>, Errno> {
 /// records: the generated files, a link in `/proc/self/fd` opened again,
 /// or the filesystem's file.
 /// `O_TMPFILE` in the directory `p`, as Linux's `vfs_tmpfile`: a directory
-/// the thread may write and search (`EACCES`), not the immutable one of a
-/// process or a thread (`EPERM`), of a file system that makes such files
+/// the thread may write and search (`EACCES`), not an immutable one, as a
+/// process's or a thread's is (`EPERM`), of a file system that makes such files
 /// (`EOPNOTSUPP`, as `/proc`'s), and a regular file there with no name, of the
-/// mode and owner any file the thread makes there has. Its path is the directory's, with the name
-/// `#<inode>` taken away, where nothing is found.
+/// mode and owner any file the thread makes there has. Its path is the
+/// directory's, with the name `#<inode>` taken away, where nothing is found.
 fn open_tmpfile(
     c: &mut Context<'_>,
     p: &Route,

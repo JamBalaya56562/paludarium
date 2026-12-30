@@ -1906,11 +1906,12 @@ fn read_master(c: &mut Context<'_>, master: &Master, out: &mut [u8]) -> Result<u
         return Ok(0);
     }
     let terminal = &master.terminal;
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = terminal.hub.token.value();
         match master.read_once(out) {
             Err(e) if e == Errno::EAGAIN && master.flags.load(Ordering::SeqCst) & NONBLOCK == 0 => {
-                wait(c, ticket, None)?;
+                slept.wait(c, ticket, None)?;
             }
             result => return result,
         }
@@ -2003,6 +2004,7 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
     let started = now(c)?;
     let mut got = 0;
     let mut deadline = None;
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = terminal.hub.token.value();
         let mut signals = Vec::new();
@@ -2051,6 +2053,9 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
         if slave.flags.load(Ordering::SeqCst) & NONBLOCK != 0 {
             return if got > 0 { Ok(got) } else { Err(Errno::EAGAIN) };
         }
+        if let Err(e) = slept.nothing(c) {
+            return if got > 0 { Ok(got) } else { Err(e) };
+        }
         let tenths = u64::from(time) * 100_000_000;
         if time > 0 && deadline.is_none() && (min == 0 || got > 0) {
             deadline = Some(if min == 0 { started } else { now(c)? } + tenths);
@@ -2058,7 +2063,7 @@ fn read_slave(c: &mut Context<'_>, slave: &Slave, out: &mut [u8]) -> Result<usiz
         if deadline.is_some_and(|deadline| now(c).is_ok_and(|now| now >= deadline)) {
             return Ok(got);
         }
-        if let Err(e) = wait(c, ticket, deadline) {
+        if let Err(e) = slept.wait(c, ticket, deadline) {
             return if got > 0 { Ok(got) } else { Err(e) };
         }
     }

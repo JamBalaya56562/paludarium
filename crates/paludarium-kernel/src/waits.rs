@@ -136,18 +136,81 @@ pub(crate) enum Found {
 /// for any change and every 10 ms, which are no wake-ups: a look at what it
 /// waits for tells, without doing any of the call. Where no look can, the
 /// wake-up counts once the call has done its work.
+///
+/// A signal may come with what ends a wait. Most calls look at their file
+/// before they look for a signal, which then ends them only where there is
+/// still nothing for them: [`Self::looks_again`].
 #[derive(Default)]
-pub(crate) struct Slept(bool);
+pub(crate) struct Slept {
+    asleep: bool,
+    /// The call looks once more after a signal ended its wait.
+    again: bool,
+    /// The call waits no longer than a time of its own ([`Self::timed`]).
+    timed: bool,
+    /// The error of the wait a signal ended, until that last look is over.
+    ended: Option<Errno>,
+}
 
 impl Slept {
+    /// Where `again` says so, the call looks at its file once more after a
+    /// signal ended its wait, as Linux 7.4 was seen to do for that kind of
+    /// call. What it finds then is its answer. If it finds nothing,
+    /// [`Self::nothing`] gives the `EINTR`, before the call asks whether its
+    /// time is up. Any other call gives `EINTR` at once.
+    pub(crate) fn looks_again(mut self, again: bool) -> Self {
+        self.again = again;
+        self
+    }
+    /// For a socket's call with `SO_RCVTIMEO` or `SO_SNDTIMEO` where `timed`
+    /// says so, which no `SA_RESTART` makes again after a signal ends it
+    /// (`sock_intr_errno`).
+    pub(crate) fn timed(mut self, timed: bool) -> Self {
+        self.timed = timed;
+        self
+    }
     /// A wait of the call has ended.
     pub(crate) fn waited(&mut self) {
-        self.0 = true;
+        self.asleep = true;
+    }
+    /// Waits as [`crate::events::wait`]. If the call looks again and only a
+    /// signal ended the wait, this gives `Ok` for that last look.
+    pub(crate) fn wait(
+        &mut self,
+        c: &mut crate::syscalls::Context<'_>,
+        ticket: u32,
+        deadline: Option<u64>,
+    ) -> Result<(), Errno> {
+        self.nothing(c)?;
+        let result = crate::events::wait_for(c, ticket, deadline, true);
+        self.waited();
+        if let Err(ended) = result {
+            self.ended = Some(ended.into());
+            if !self.again || ended != crate::events::Ended::Signal {
+                return self.nothing(c);
+            }
+        }
+        Ok(())
+    }
+    /// The call found nothing: the error of the wait before, if a signal
+    /// ended it. Most calls ask this before whether the file still blocks, as
+    /// Linux reads `O_NONBLOCK` as they start, or returns from the wait itself.
+    pub(crate) fn nothing(&mut self, c: &mut crate::syscalls::Context<'_>) -> Result<(), Errno> {
+        let Some(error) = self.ended.take() else {
+            return Ok(());
+        };
+        if self.timed {
+            c.process.restart = None;
+        }
+        Err(error)
+    }
+    /// Whether a signal ended the last wait: this is the last look.
+    pub(crate) fn ended(&self) -> bool {
+        self.ended.is_some()
     }
     /// Whether a wake-up of the call is to be counted before it moves
     /// anything: it slept, in a deadline task.
     pub(crate) fn counts(&self) -> bool {
-        self.0 && WAKER.with(|waker| waker.borrow().is_some())
+        self.asleep && WAKER.with(|waker| waker.borrow().is_some())
     }
     /// Makes `attempt`, the wake-up counted before it if `look` finds the
     /// file ready. What it found may be gone by then: the attempt tells. Of a
@@ -170,10 +233,10 @@ impl Slept {
                     });
                     let result = attempt();
                     let again = matches!(result, Err(e) if e == Errno::EAGAIN);
-                    self.0 = again
+                    self.asleep = again
                         && asleep
                             .is_some_and(|(group, tid, was)| group.deadline_sleeps_on(tid, &was));
-                    if !self.0 {
+                    if !self.asleep {
                         switches::over();
                     }
                     return result;
@@ -187,7 +250,7 @@ impl Slept {
     }
     /// The call, if it slept, has woken ([`woken`]).
     pub(crate) fn over(&mut self, host: &dyn Host) {
-        if std::mem::take(&mut self.0) {
+        if std::mem::take(&mut self.asleep) {
             woken(host);
         }
     }
@@ -721,7 +784,8 @@ mod tests {
     }
 
     /// A task that sat out the rest of its period for what another task took
-    /// meanwhile was not woken, where Linux wakes only the first that waits:
+    /// meanwhile is taken not to have been woken, where Linux wakes only the
+    /// first that waits, which it was not unless it had waited longest:
     /// it runs at once for what comes in the next period, which its new
     /// deadline would have made it wait for too. Of a file that wakes all,
     /// the wake-up counts, as it does where something was left.

@@ -1522,6 +1522,20 @@ impl Registry {
 }
 
 impl Group {
+    /// Queues an event of no mark, for a test.
+    #[cfg(test)]
+    pub(crate) fn overflows(&self) {
+        self.queue().events.push_back(Event {
+            mask: Q_OVERFLOW,
+            task: TaskRef::default(),
+            numbers: KeptPid::default(),
+            attr: None,
+            body: Body::Overflow,
+            perm: None,
+            bucket: 0,
+        });
+        self.hub.changed();
+    }
     fn queue(&self) -> MutexGuard<'_, Queue> {
         lock(&self.queue)
     }
@@ -2458,7 +2472,7 @@ fn read_events(
     nowait: bool,
 ) -> Result<usize, Errno> {
     let info_mode = group.flags & INFO_MODES;
-    let mut slept = crate::waits::Slept::default();
+    let mut slept = crate::waits::Slept::default().looks_again(true);
     loop {
         let ticket = c.files.readiness.token.value();
         let mut error = None;
@@ -2521,8 +2535,7 @@ fn read_events(
         if crate::events::signalled(c) {
             return Err(Errno(4));
         }
-        crate::events::wait(c, ticket, None)?;
-        slept.waited();
+        slept.wait(c, ticket, None)?;
     }
 }
 

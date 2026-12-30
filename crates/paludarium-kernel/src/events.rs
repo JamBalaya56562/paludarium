@@ -42,6 +42,49 @@ pub(crate) fn out_of_memory(c: &Context<'_>) -> bool {
     socket_memory::is_over() || c.mem.is_out_of_memory()
 }
 
+/// Why a wait ended other than for a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// By a signal, or by io_uring task work, which ends a wait as one does.
+    /// Both stay, so a call that looks at its file once more ends its next
+    /// wait by them, if it has one.
+    Signal,
+    /// By anything else, or by a signal along with it: `execve` or a tracer,
+    /// which interrupt a thread once, or a signal that ends the process as
+    /// good as when it was sent, which the call is not to take.
+    Other(Errno),
+}
+impl From<Errno> for Ended {
+    fn from(error: Errno) -> Self {
+        Self::Other(error)
+    }
+}
+impl From<Ended> for Errno {
+    fn from(ended: Ended) -> Self {
+        match ended {
+            Ended::Signal => Errno(4),
+            Ended::Other(error) => error,
+        }
+    }
+}
+/// What ended a wait whose drains gave `receipt`, which alone tells of an
+/// interruption by then. The thread's own wake flag tells nothing: a signal
+/// sets it too. A signal whose default is to dump core counts as one that the
+/// process lives on from, as it is only decided once it is taken.
+fn ended(c: &Context<'_>, receipt: &crate::inbox::WakeReceipt) -> Ended {
+    let cancelled = !c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst);
+    if (crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified())
+        && !receipt.control
+        && !cancelled
+        && !crate::fanotify::fatal(c)
+        && !out_of_memory(c)
+    {
+        Ended::Signal
+    } else {
+        Ended::Other(Errno(4))
+    }
+}
+
 /// [`signalled`] without the task work (`task_sigpending`), which io_uring's
 /// own wait runs instead of ending (`io_cqring_wait_schedule`).
 pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
@@ -53,7 +96,7 @@ pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
 
 /// Sample the ticket before readiness inspection to prevent lost writes.
 pub(crate) fn wait(c: &mut Context<'_>, ticket: u32, deadline: Option<u64>) -> Result<(), Errno> {
-    wait_for(c, ticket, deadline, true)
+    Ok(wait_for(c, ticket, deadline, true)?)
 }
 
 /// [`wait`], which io_uring task work waiting to run ends with `EINTR` only
@@ -63,7 +106,7 @@ pub(crate) fn wait_for(
     ticket: u32,
     deadline: Option<u64>,
     task_work_ends: bool,
-) -> Result<(), Errno> {
+) -> Result<(), Ended> {
     let ends = |c: &Context<'_>, receipt: &crate::inbox::WakeReceipt| {
         if task_work_ends {
             signalled(c) || receipt.interrupted
@@ -80,7 +123,7 @@ pub(crate) fn wait_for(
     let now = c.host.clock(paludarium_host::ClockId::Monotonic)?;
     c.group.expire_timer(c.process, now);
     if ends(c, &receipt) {
-        return Err(Errno(4));
+        return Err(ended(c, &receipt));
     }
     // Owner receipts distinguish metadata from actual interruption, including
     // notifications that precede entry. Bounded waits also observe group exit.
@@ -127,7 +170,7 @@ pub(crate) fn wait_for(
             && c.group.timer_generation() == generation
             && (task_work_ends || !c.inbox.notified()))
     {
-        Err(Errno(4))
+        Err(ended(c, &receipt))
     } else {
         Ok(())
     }

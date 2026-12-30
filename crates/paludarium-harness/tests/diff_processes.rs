@@ -541,8 +541,10 @@ mod linux {
                     | "cpu-timer-others"
                     | "deadline-moves"
                     | "deadline-moves-later"
+                    | "deadline-moves-signal"
                     | "deadline-moves-two"
                     | "deadline-wake"
+                    | "waits-other-ends"
                     | "perf-counts"
                     | "perf-exec"
                     | "perf-prctl"
@@ -916,6 +918,8 @@ mod linux {
         deadline_moves => ("deadline-moves", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_later => ("deadline-moves-later", "deadline-moves", root),
+        // Makes deadline tasks.
+        deadline_moves_signal => ("deadline-moves-signal", "deadline-moves", root),
         // Makes deadline tasks.
         deadline_moves_two => ("deadline-moves-two", "deadline-moves", root),
         // Mounts in a mount namespace of its own, which takes CAP_SYS_ADMIN.
@@ -1986,6 +1990,8 @@ mod linux {
         processes_socket_pidfd => ("socket-pidfd", "process"),
         processes_socket_rcvlowat => ("socket-rcvlowat", "process"),
         processes_socket_timeouts => ("socket-timeouts", "process"),
+        // Makes a network namespace (so as root) for its TCP connection.
+        processes_socket_timeouts_ended => ("socket-timeouts-ended", "process", root),
         processes_socket_timestamp => ("socket-timestamp", "process"),
         processes_socket_timestamping => ("socket-timestamping", "process"),
         // Makes its internet sockets in a network namespace of its own, so as
@@ -2473,6 +2479,8 @@ mod linux {
         wait_interrupt => ("wait-interrupt", "process"),
         wait_restart => ("wait-restart", "process"),
         wait_specific => ("wait-specific", "process"),
+        // Makes network and IPC namespaces of its own (CAP_SYS_ADMIN).
+        waits_other_ends => ("waits-other-ends", "deadline-moves", root),
         // Mounts proc file systems and gives up root (CAP_SYS_ADMIN, CAP_SETUID).
         watch_permission => ("watch-permission", "watch-permission", root),
     );
