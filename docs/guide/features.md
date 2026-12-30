@@ -1189,7 +1189,9 @@ kernel.
   sender is writable to `poll`, and a waiting send wakes, only once a
   quarter of it is free (`unix_writable`), or the wait's `SO_SNDTIMEO`
   is up, when the send looks once more; a datagram longer than `SO_SNDBUF`
-  less 32 bytes is `EMSGSIZE`. The receiver's unread bytes bound nothing.
+  less 32 bytes is `EMSGSIZE`, and one of more than 4263616 bytes
+  `ENOBUFS` once there is room, as Linux has no head to hold it. The
+  receiver's unread bytes bound nothing.
   A packet socket's messages (`SOCK_SEQPACKET`) take and wait the same,
   as Linux's `unix_seqpacket_sendmsg` sends them through
   `unix_dgram_sendmsg`: the size is checked before a shutdown (`EPIPE`).
@@ -4667,7 +4669,8 @@ kernel.
     or a negative one when that is taken; `connect` or the first send binds
     an unbound socket the same way; `getsockname` and `getpeername` give
     the port and groups; a datagram to another socket's port reaches it
-    (`ECONNREFUSED` for none). `recvmsg` gives the sender's `sockaddr_nl`,
+    (`ECONNREFUSED` for none). To a group, one of more than 4193984 bytes
+    is `ENOBUFS`. `recvmsg` gives the sender's `sockaddr_nl`,
     `MSG_PEEK` and `MSG_TRUNC` work, and `SO_RCVBUF`, `SO_SNDBUF`,
     `SO_RCVTIMEO`, `NETLINK_PKTINFO`, `NETLINK_BROADCAST_ERROR`,
     `NETLINK_NO_ENOBUFS`, `NETLINK_LISTEN_ALL_NSID` (which needs
@@ -4711,7 +4714,8 @@ kernel.
     that part has room, as `inet6_dump_ifaddr` and `inet6_dump_ifinfo` put
     it. An error, or a success with `NLM_F_ACK`, is answered with
     `NLMSG_ERROR`, which carries the whole request with an error unless
-    `NETLINK_CAP_ACK` is set. With `NETLINK_EXT_ACK`, an error and a dump's
+    `NETLINK_CAP_ACK` is set. One too large for a head, of a request of more
+    than 4193964 bytes, is lost, and the next receive is `ENOBUFS`. With `NETLINK_EXT_ACK`, an error and a dump's
     `NLMSG_DONE` that ends it at once carry what Linux's
     `netlink_ext_ack` holds (`NLM_F_ACK_TLVS`): Linux's message
     (`NLMSGERR_ATTR_MSG`), the offset of the attribute at fault
