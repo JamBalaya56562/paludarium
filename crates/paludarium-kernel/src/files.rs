@@ -10579,7 +10579,8 @@ fn path_statfs(c: &Context<'_>, p: &Route) -> Result<paludarium_host::FsStats, E
 /// descriptor is not looked up again, as the number may be another file's by
 /// now. Two that it did not find still are: the program of an `exe` link, as
 /// one that holds no file is not found either, and a descriptor of a thread
-/// with a table of its own whose process's first thread ends just then.
+/// with a table of its own whose process's first thread ends just then. For a
+/// call other than `statfs` every link not found is, as before.
 fn looked_statfs(
     c: &Context<'_>,
     p: &Route,
@@ -10589,11 +10590,6 @@ fn looked_statfs(
         return descriptor_statfs(c, d);
     }
     Ok(if in_proc(p) {
-        // The link of a descriptor that was not found is not there, though
-        // its process may be by now.
-        if is_descriptor_link(c, p) {
-            return Err(Errno::ENOENT);
-        }
         match generated_stat(c, p, true)? {
             // A namespace's link leads to its nsfs file.
             Some((_, device, _)) if device == crate::namespaces::DEVICE => pseudo_fs(NSFS_MAGIC),
@@ -11151,26 +11147,30 @@ fn with_descriptor(c: &Context<'_>, fd: u64, tell: impl FnOnce(&Descriptor)) {
 /// Linux's pseudo files are `FMODE_NONOTIFY`.
 pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     let queues = crate::mqueue::told_device(&*d.file);
+    let there = queues
+        .filter(|_| !d.path.is_empty())
+        .map(|_| descriptor_device(c, d));
     // A queue at a place where watches do not find it by its own device is
-    // told of by its path, as another file.
-    let elsewhere = !d.path.is_empty() && queues.is_some_and(|own| own != descriptor_device(c, d));
-    let told = d.told.as_ref().filter(|_| !elsewhere);
-    if let Some(told) = told.filter(|_| d.file.flags() & O_PATH == 0) {
+    // told of by its path as well, as another file.
+    let elsewhere = there.is_some_and(|there| queues != Some(there));
+    if let Some(told) = d.told.as_ref().filter(|_| d.file.flags() & O_PATH == 0) {
         told.tell(mask);
-        // fanotify's groups hear of its reads and writes alone, by its path.
-        if !d.path.is_empty()
-            && let Ok(stat) = d.file.stat()
-        {
-            let fs = c.files.fs();
-            c.files.caches.notify.fan_event(
-                (&**fs.whole(), &d.path, false),
-                descriptor_device(c, d),
-                &stat,
-                mask,
-                &|| crate::fanotify::path_opener(fs.whole(), &d.path),
-            );
+        if !elsewhere {
+            // fanotify's groups hear of its reads and writes alone, by its path.
+            if !d.path.is_empty()
+                && let Ok(stat) = d.file.stat()
+            {
+                let fs = c.files.fs();
+                c.files.caches.notify.fan_event(
+                    (&**fs.whole(), &d.path, false),
+                    there.unwrap_or_else(|| descriptor_device(c, d)),
+                    &stat,
+                    mask,
+                    &|| crate::fanotify::path_opener(fs.whole(), &d.path),
+                );
+            }
+            return;
         }
-        return;
     }
     // One that never tells.
     if queues.is_none() && tells_as_made(d).is_some() {
@@ -11187,7 +11187,7 @@ pub(crate) fn notify_open(c: &Context<'_>, d: &Descriptor, mask: u32) {
     let opener = || crate::fanotify::path_opener(fs, &d.path);
     c.files.caches.notify.file_event(
         Some((&**fs, &d.path, false)),
-        descriptor_device(c, d),
+        there.unwrap_or_else(|| descriptor_device(c, d)),
         &stat,
         mask,
         d.file.mount_held(),
@@ -12475,16 +12475,23 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
             // that file's mount: all of the answer goes by the one look at it,
             // as the number may be another file's at the next.
             let (stats, flags, device) = match linked_descriptor(c, &p)? {
-                // The file goes before the answer is written, which may wait.
+                // This hold of the file goes before the answer is written, which
+                // may wait; an own descriptor is held for the whole call.
                 Some(d) => {
                     let stats = looked_statfs(c, &p, Some(&d))?;
                     let flags = descriptor_statfs_flags(c, &d, &stats);
                     (stats, flags, descriptor_device(c, &d))
                 }
                 None => {
-                    let stats = looked_statfs(c, &p, None)?;
                     // As one in `/dev` leads to `/proc` (`/dev/fd`).
-                    let flags = mount_statfs_flags(c, &stats, &dev_followed(&p, true), false);
+                    let target = dev_followed(&p, true);
+                    // The link of a descriptor that was not found is not
+                    // there, though its process may be by now.
+                    if is_descriptor_link(c, &target) {
+                        return Err(Errno::ENOENT);
+                    }
+                    let stats = looked_statfs(c, &p, None)?;
+                    let flags = mount_statfs_flags(c, &stats, &target, false);
                     (stats, flags, watched_device(c, &p, true))
                 }
             };
