@@ -6285,14 +6285,18 @@ fn new_name_free(c: &Context<'_>, dir: u64, raw: &[u8], new: &Route) -> Result<(
     Ok(())
 }
 /// The name `new`, which the caller found free (`EEXIST`), for the open
-/// file of `d`, which has none, in `do_linkat`'s order: a mount that is not
-/// read-only (`EROFS`), the same mount as the file's (`EXDEV`), a directory
-/// the thread may write and search (`EACCES`), then its file system, which
+/// file of `d`, which has none. Asked in this order, which has the first two
+/// before the third, unlike Linux: a mount that is not
+/// read-only (`EROFS`), the same mount as the file's (`EXDEV`), what is wrong
+/// with the name (`ENOENT`, `ENOTDIR`, `ENAMETOOLONG`), the right that Landlock's
+/// rules give to make such a file in the new directory, a directory
+/// the thread may write and search (`EACCES`), a file of status `stat` that may
+/// change (`EPERM`), then its file system, which
 /// gives a name only to a file `O_TMPFILE` made without `O_EXCL` (else
 /// `ENOENT`).
 fn link_unnamed(
     c: &Context<'_>,
-    d: &Descriptor,
+    (d, stat): (&Descriptor, &FileStat),
     (new_dir, new_raw): (u64, &[u8]),
     new: &Route,
 ) -> Result<u64, Errno> {
@@ -6301,7 +6305,25 @@ fn link_unnamed(
     if fs.mount_id(&Route::from_root(&d.path[..]).parent()) != fs.mount_id(&new.parent()) {
         return Err(EXDEV);
     }
+    let name = &new.prefix(crate::permissions::trimmed(new).len());
+    parent_there(c, name)?;
+    match fs.metadata(name, false) {
+        Ok(_) => return Err(Errno::EEXIST),
+        Err(Errno::ENOENT) if new_raw.last() != Some(&b'/') => {}
+        Err(error) => return Err(error),
+    }
+    if c.process.credentials.landlock != Default::default() {
+        // Where the walk of the name leads: a `..` in it may follow a symbolic
+        // link, so none is taken off the text.
+        let above = match name.normalized() {
+            Ok(normal) if Generated::of(&normal).kernels() => Some(normal.parent()),
+            _ => resolved(c.files, &name.parent()),
+        };
+        let needs = crate::landlock::make_access(stat.mode, stat.rdev);
+        crate::landlock::check(c, &above.ok_or(Errno::ENOENT)?, needs)?;
+    }
     crate::permissions::create(c, &c.process.credentials, new_dir, new_raw, false)?;
+    attributes::unchangeable(stat)?;
     fs.link_file(&*d.file, new)?;
     Ok(0)
 }
@@ -6314,7 +6336,7 @@ fn link_unnamed(
 /// (EXDEV), then `fs.protected_hardlinks` asks whose file it is
 /// ([`crate::permissions::may_link`]), all before `may_create`. A file no
 /// path names any more is ENOENT, as Linux's `vfs_link` finds it with no
-/// links, and a memfd, a pipe or a socket is on a filesystem of its own
+/// links, after the checks of [`link_unnamed`] for a regular one, and a memfd, a pipe or a socket is on a filesystem of its own
 /// (EXDEV).
 fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
     const AT_SYMLINK_FOLLOW: u64 = 0x400;
@@ -6439,7 +6461,7 @@ fn link(c: &Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno> {
                 // which its file system may link by itself: one `O_TMPFILE`
                 // made, named or not yet. One removed has no link left.
                 if stat.mode & 0o170000 == 0o100000 {
-                    return link_unnamed(c, &d, (new_dir, &new_raw), &new);
+                    return link_unnamed(c, (&d, &stat), (new_dir, &new_raw), &new);
                 }
                 return Err(Errno::ENOENT);
             }

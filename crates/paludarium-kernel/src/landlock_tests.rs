@@ -1533,3 +1533,187 @@ fn an_exec_of_a_file_without_a_path_is_refused() {
         assert_eq!(got, EACCES, "{by_link}");
     }
 }
+
+/// A name for an open file: of the file `O_TMPFILE` made, or of one that has
+/// a name, by an empty path or by its link in `/proc/self/fd`.
+fn name_opened(e: &mut Env, fd: i64, to: &str, by_link: bool) -> i64 {
+    const LINKAT: u64 = 265;
+    let (path, flags) = if by_link {
+        (format!("/proc/self/fd/{fd}"), 0x400)
+    } else {
+        (String::new(), 0x1000)
+    };
+    let (old, new) = (e.put(0x51, &path), e.put(0x52, to));
+    e.call(LINKAT, [fd as u64, old, FDCWD, new, flags])
+}
+
+/// The first name of a file `O_TMPFILE` made is asked of the domain as a
+/// further name of a file that has one, where the new directory alone decides.
+#[test]
+fn a_file_without_a_name_gets_one_as_any_other_does() {
+    const O_TMPFILE: u64 = 0o20_200_000;
+    const LINKED: &str = "/tmp/to-a/new";
+    let mut wrong = Vec::new();
+    let mut seen = std::collections::BTreeMap::new();
+    let rights = [0, MKFILE, REFER, MKFILE | REFER, MKFILE | REFER | EXECUTE];
+    for (a, b) in rights.iter().flat_map(|a| rights.map(|b| (*a, b))) {
+        for to in ["/tmp/a/new", LINKED, "/tmp/b/new", "/tmp/none/new"] {
+            for by_link in [false, true] {
+                let answers = [false, true].map(|unnamed| {
+                    let mut e = Env::new();
+                    e.two_directories("/tmp/t");
+                    for (dir, at) in [("/tmp/t/a", "/tmp/a"), ("/tmp/t/b", "/tmp/b")] {
+                        assert_eq!(e.two(RENAME, dir, at), 0);
+                    }
+                    assert_eq!(e.two(SYMLINK, "a", "/tmp/to-a"), 0);
+                    let fd = if unnamed {
+                        e.on(OPEN, "/tmp/to-a", [O_TMPFILE | 2, 0o600])
+                    } else {
+                        e.on(OPEN, "/tmp/a/f", [2, 0])
+                    };
+                    assert!(fd >= 0, "{fd}");
+                    let rules: Vec<_> = [("/tmp/a", a), ("/tmp/b", b)]
+                        .into_iter()
+                        .filter(|(_, rights)| *rights != 0)
+                        .collect();
+                    e.restrict(&[(MKFILE | REFER | EXECUTE, &rules)]);
+                    name_opened(&mut e, fd, to, by_link)
+                });
+                *seen.entry(answers[0]).or_insert(0) += 1;
+                if answers[0] != answers[1] && answers[0] != EXDEV {
+                    wrong.push((a, b, to, by_link, answers));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ: {wrong:#?}", wrong.len());
+    // Every answer there is came up.
+    let answers: Vec<_> = seen.keys().copied().collect();
+    assert_eq!(answers, [EXDEV, EACCES, ENOENT, 0], "{seen:?}");
+}
+
+/// The directory of a first name is the one its path leads to: a `..` after a
+/// symbolic link goes up from where that leads.
+#[test]
+fn a_first_name_after_dots_is_asked_of_its_own_directory() {
+    const O_TMPFILE: u64 = 0o20_200_000;
+    const CONNECT_TCP: u64 = 1 << 1;
+    // Beneath /tmp/a, and beneath /tmp/b; none for a domain of network rights.
+    let all = Some((MKFILE, MKFILE));
+    for (allowed, expected) in [
+        (None, 0),
+        (all, 0),
+        (Some((0, MKFILE)), 0),
+        (Some((MKFILE, 0)), EACCES),
+    ] {
+        for to in [
+            "/tmp/a/up/../new",
+            "/tmp/a/up/../e/new",
+            "/tmp/a/./up/../e/../new",
+        ] {
+            for by_link in [false, true] {
+                let mut e = Env::new();
+                e.two_directories("/tmp/t");
+                for (dir, at) in [("/tmp/t/a", "/tmp/a"), ("/tmp/t/b", "/tmp/b")] {
+                    assert_eq!(e.two(RENAME, dir, at), 0);
+                }
+                assert_eq!(e.two(SYMLINK, "/tmp/b/e", "/tmp/a/up"), 0);
+                let fd = e.on(OPEN, "/tmp/a", [O_TMPFILE | 2, 0o600]);
+                assert!(fd >= 0, "{fd}");
+                if let Some((a, b)) = allowed {
+                    let rules: Vec<_> = [("/tmp/a", a), ("/tmp/b", b)]
+                        .into_iter()
+                        .filter(|(_, rights)| *rights != 0)
+                        .collect();
+                    e.restrict(&[(MKFILE, &rules)]);
+                } else {
+                    let ruleset = e.ruleset(&[0, CONNECT_TCP]);
+                    e.enforce(ruleset);
+                }
+                let got = name_opened(&mut e, fd, to, by_link);
+                assert_eq!(got, expected, "{allowed:?} {to} {by_link}");
+            }
+        }
+    }
+}
+
+/// Nor does a file get its first name that may not change or only grow. What is
+/// at the name, and then the domain, tell first.
+#[test]
+fn an_unchangeable_file_without_a_name_gets_none() {
+    const O_TMPFILE: u64 = 0o20_200_000;
+    const SETFLAGS: u64 = 0x4008_6602;
+    const EPERM: i64 = -1;
+    const EEXIST: i64 = -17;
+    const ENOTDIR: i64 = -20;
+    for (flag, refused) in [(0x10, EPERM), (0x20, EPERM), (0x40, 0)] {
+        for (domain, allowed) in [(false, refused), (true, EACCES)] {
+            for by_link in [false, true] {
+                for (to, expected) in [
+                    ("/tmp/new", allowed),
+                    ("/tmp/there", EEXIST),
+                    ("/tmp/none/new", ENOENT),
+                    ("/tmp/there/new", ENOTDIR),
+                ] {
+                    let mut e = Env::new();
+                    e.make("/tmp/there");
+                    let fd = e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]);
+                    let at = e.words(0x50, &[flag]);
+                    assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
+                    if domain {
+                        e.restrict(&[(MKFILE, &[])]);
+                    }
+                    let got = name_opened(&mut e, fd, to, by_link);
+                    assert_eq!(got, expected, "{flag:x} {domain} {by_link} {to}");
+                }
+            }
+        }
+    }
+}
+
+/// What is wrong with a first name is told before anything that refuses the file.
+#[test]
+fn a_first_name_is_looked_at_before_its_file() {
+    const O_TMPFILE: u64 = 0o20_200_000;
+    const SETFLAGS: u64 = 0x4008_6602;
+    let long = ["/tmp", "/tmp/none", "/tmp/there"];
+    let long = long.map(|dir| format!("{dir}/{}", "x".repeat(256)));
+    let mut wrong = Vec::new();
+    for (to, expected) in [
+        ("/tmp/there", -17),
+        ("/tmp/there/", -17),
+        ("/tmp/dangling", -17),
+        ("/tmp/dangling/", -17),
+        ("/tmp/.", -17),
+        ("/tmp/free/", ENOENT),
+        ("/tmp/none/new", ENOENT),
+        ("/tmp/none/new/", ENOENT),
+        ("/tmp/there/new", -20),
+        (&long[0][..], -36),
+        (&long[1][..], ENOENT),
+        (&long[2][..], -20),
+    ] {
+        for refused in ["not", "domain", "flag"] {
+            for by_link in [false, true] {
+                let mut e = Env::new();
+                e.make("/tmp/there");
+                assert_eq!(e.two(SYMLINK, "nowhere", "/tmp/dangling"), 0);
+                let fd = e.on(OPEN, "/tmp", [O_TMPFILE | 2, 0o600]);
+                assert!(fd >= 0, "{fd}");
+                match refused {
+                    "domain" => e.restrict(&[(MKFILE, &[])]),
+                    "flag" => {
+                        let at = e.words(0x50, &[0x10]);
+                        assert_eq!(e.call(16, [fd as u64, SETFLAGS, at, 0, 0]), 0);
+                    }
+                    _ => {}
+                }
+                let got = name_opened(&mut e, fd, to, by_link);
+                if got != expected {
+                    wrong.push((to.get(..20).unwrap_or(to), refused, by_link, got, expected));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ: {wrong:#?}", wrong.len());
+}
