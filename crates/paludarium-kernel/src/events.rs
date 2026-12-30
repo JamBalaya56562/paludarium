@@ -49,9 +49,14 @@ pub(crate) enum Ended {
     /// Both stay, so a call that looks at its file once more ends its next
     /// wait by them, if it has one.
     Signal,
-    /// By anything else, or by a signal along with it: `execve` or a tracer,
-    /// which interrupt a thread once, or a signal that ends the process as
-    /// good as when it was sent, which the call is not to take.
+    /// By a tracer, which interrupts a thread once, with or without a signal:
+    /// the call is not to wait again.
+    Interrupted,
+    /// By anything else: as the process ends, or the thread for another's
+    /// `execve`, or by an error. The call is not to touch memory then, as a
+    /// thread that would serve its fault may be gone, nor to take a file and
+    /// leave a timer's signal, which ends the process as good as when it was
+    /// sent, blocked again.
     Other(Errno),
 }
 impl From<Errno> for Ended {
@@ -62,7 +67,7 @@ impl From<Errno> for Ended {
 impl From<Ended> for Errno {
     fn from(ended: Ended) -> Self {
         match ended {
-            Ended::Signal => Errno(4),
+            Ended::Signal | Ended::Interrupted => Errno(4),
             Ended::Other(error) => error,
         }
     }
@@ -73,12 +78,12 @@ impl From<Ended> for Errno {
 /// process lives on from, as it is only decided once it is taken.
 fn ended(c: &Context<'_>, receipt: &crate::inbox::WakeReceipt) -> Ended {
     let cancelled = !c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst);
-    if (crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified())
-        && !receipt.control
-        && !cancelled
-        && !crate::fanotify::fatal(c)
-        && !out_of_memory(c)
-    {
+    let ends = cancelled || out_of_memory(c) || c.group.retired(c.tid) || crate::fanotify::fatal(c);
+    if ends {
+        Ended::Other(Errno(4))
+    } else if receipt.control {
+        Ended::Interrupted
+    } else if crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified() {
         Ended::Signal
     } else {
         Ended::Other(Errno(4))

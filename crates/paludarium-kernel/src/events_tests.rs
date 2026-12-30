@@ -14011,6 +14011,12 @@ mod looks {
                 (Next::Resume, Errno::EAGAIN.to_syscall_return())
             }
             EventAndFatal => (Next::Exit(ExitStatus::Signaled(14)), eintr),
+            // These look once more after an interruption too.
+            EventAndInterruption | EventSignalAndInterruption
+                if ["poll", "ppoll", "pselect6"].contains(&case.name) =>
+            {
+                (Next::Resume, case.gives)
+            }
             _ => (Next::Resume, eintr),
         };
         [(next, gave), right]
@@ -14026,9 +14032,9 @@ mod looks {
     /// A signal that comes with what a call waits for leaves the answer to the
     /// kind of call. Without that event the signal is the answer, also where
     /// the call's time is up, which Linux looks at first for some of them
-    /// (docs/guide/limitations.md). A fatal signal, and an interruption, end
-    /// every call without another look. Work of io_uring ends a wait as a signal
-    /// does.
+    /// (docs/guide/limitations.md). A timer's fatal signal ends every call
+    /// without another look, and an interruption every one but a poll. Work of
+    /// io_uring ends a wait as a signal does.
     #[test]
     fn a_call_a_signal_wakes_looks_once_more_and_no_more() {
         use With::*;
@@ -14057,5 +14063,511 @@ mod looks {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+}
+
+/// A file whose wake-ups pass every wait by, though it is ready after them.
+#[derive(Default)]
+struct Unheard {
+    mask: std::sync::atomic::AtomicU32,
+    /// It is an ordinary file, whose events a look at it takes.
+    once: bool,
+    /// Its input's generation.
+    input: std::sync::atomic::AtomicU64,
+    /// The wake-ups that every wait hears.
+    heard: std::sync::atomic::AtomicU64,
+    watchers: paludarium_host::WakeWatchers,
+}
+impl paludarium_host::FileHandle for Unheard {
+    fn readiness(&self) -> Result<(u32, u64, u64), Errno> {
+        let mask = if self.once {
+            self.mask.swap(0, Ordering::SeqCst)
+        } else {
+            self.mask.load(Ordering::SeqCst)
+        };
+        Ok((mask, self.input.load(Ordering::SeqCst), 0))
+    }
+    fn wakes_heard(&self, _: u32) -> Option<u64> {
+        (!self.once).then(|| self.heard.load(Ordering::SeqCst))
+    }
+    fn watch_wakes(&self, waiter: &Arc<paludarium_host::FirstWakes>) -> bool {
+        self.watchers.add(waiter);
+        true
+    }
+    fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn write(&self, _: &[u8]) -> Result<usize, Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn seek(&self, _: i64, _: u32) -> Result<u64, Errno> {
+        Err(Errno::ESPIPE)
+    }
+    fn stat(&self) -> Result<paludarium_host::FileStat, Errno> {
+        Ok(crate::files::anon_inode_stat())
+    }
+    fn truncate(&self, _: u64) -> Result<(), Errno> {
+        Err(Errno::EINVAL)
+    }
+    fn flock(&self, _: u32) -> Result<(), Errno> {
+        Ok(())
+    }
+    fn flags(&self) -> u32 {
+        2
+    }
+    fn set_flags(&self, _: u32) -> Result<(), Errno> {
+        Ok(())
+    }
+}
+
+/// A poll sleeps on when a file it waits for became ready with no wake-up for
+/// it, and finds it when its time is out, a signal comes or another file is
+/// ready: what it returns is what every file is then. An event that a file
+/// tells of only once is not lost by the look that ends the sleep, and a
+/// descriptor that names another file by then is looked at.
+#[test]
+fn a_poll_looks_at_every_file_before_it_ends() {
+    const PRI: u32 = 2;
+    for ends in [
+        "time",
+        "signal",
+        "signal and file",
+        "file",
+        "once",
+        "epoll",
+        "replaced",
+    ] {
+        let mut f = Fixture::new();
+        let file = Arc::new(Unheard::default());
+        let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
+        let other = f.event(0);
+        let written = f.kernel.files.descriptor(other).unwrap().file;
+        let watched = Arc::new(Unheard::default());
+        watched.mask.store(4, Ordering::SeqCst);
+        let e = f.epoll();
+        let inner = f
+            .kernel
+            .files
+            .install(watched.clone(), false, 1024)
+            .unwrap();
+        assert_eq!(f.add(e, u64::from(inner), 4 | 1 << 31, 0), 0);
+        assert_eq!(f.poll(e, 0), 1);
+        let once = Arc::new(Unheard {
+            once: true,
+            ..Unheard::default()
+        });
+        let told = f.kernel.files.install(once.clone(), false, 1024).unwrap();
+        let second = match ends {
+            "epoll" => e,
+            "once" => u64::from(told),
+            _ => other,
+        };
+        for (n, (fd, events)) in [(fd, PRI), (second, 1)].into_iter().enumerate() {
+            let entry = fd | u64::from(events) << 32;
+            f.mem
+                .write_u64(GuestAddr(DATA + 64 + 8 * n as u64), entry)
+                .unwrap();
+        }
+        if ends.starts_with("signal") {
+            f.thread.cpu.gpr[reg::RSP] = DATA + 0x4000;
+            f.thread.state.signal_actions.insert(
+                14,
+                SignalAction {
+                    handler: DATA + 0x1000,
+                    flags: 0x4000000,
+                    restorer: DATA + 0x1010,
+                    mask: 0,
+                },
+            );
+            f.kernel.group.set_timer(signals::RealTimer {
+                deadline: Some(5_000_000),
+                interval: 0,
+            });
+        }
+        let hub = Arc::clone(&f.kernel.files.readiness);
+        let (host, fds) = (Arc::clone(&f.host), Arc::clone(&f.kernel.files.fds));
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            if ends != "replaced" {
+                file.mask.store(PRI, Ordering::SeqCst);
+            }
+            match ends {
+                "signal and file" => {
+                    host.now.store(5_000_000, Ordering::SeqCst);
+                    assert_eq!(written.write(&1u64.to_le_bytes()), Ok(8));
+                }
+                "once" => once.mask.store(1, Ordering::SeqCst),
+                "replaced" => {
+                    let new = Unheard::default();
+                    new.mask.store(PRI, Ordering::SeqCst);
+                    let mut fds = fds.lock().unwrap();
+                    fds.get_mut(&(fd as u32)).unwrap().file = Arc::new(new);
+                }
+                "file" => assert_eq!(written.write(&1u64.to_le_bytes()), Ok(8)),
+                // As a terminal's new `termios`, for one that waits for
+                // output too.
+                "epoll" => {
+                    watched.input.fetch_add(1, Ordering::SeqCst);
+                    watched.watchers.woke_all();
+                }
+                _ => {}
+            }
+            hub.changed();
+        }));
+        let both = matches!(ends, "signal and file" | "file" | "once" | "epoll");
+        assert_eq!(
+            f.ret(7, [DATA + 64, 2, 20, 0, 0, 0]),
+            1 + u64::from(both),
+            "{ends}"
+        );
+        let slept = match ends {
+            "time" => 20_000_000,
+            "signal" | "signal and file" => 5_000_000,
+            _ => 0,
+        };
+        assert_eq!(f.host.now.load(Ordering::SeqCst), slept, "{ends}");
+        let answer = |n: u64| {
+            let mut bytes = [0; 2];
+            f.mem
+                .read(GuestAddr(DATA + 70 + 8 * n), &mut bytes)
+                .unwrap();
+            u16::from_le_bytes(bytes)
+        };
+        assert_eq!(
+            [answer(0), answer(1)],
+            [PRI as u16, u16::from(both)],
+            "{ends}"
+        );
+    }
+}
+
+/// Once a descriptor that a poll sleeps on names another file, the poll looks
+/// at it at every change, though none wakes such a wait: whether the first file
+/// is there or gone, and if it names one with other changes meanwhile.
+#[test]
+fn a_poll_looks_at_each_change_once_a_descriptor_names_another_file() {
+    const PRI: u32 = 2;
+    for (kept, between) in [(true, false), (false, false), (true, true)] {
+        let mut f = Fixture::new();
+        // Another that has such changes, so that the poll goes by them.
+        let [old, still, new] = [(); 3].map(|()| Arc::new(Unheard::default()));
+        let fd = f.kernel.files.install(old.clone(), false, 1024).unwrap();
+        let other = f.kernel.files.install(still, false, 1024).unwrap();
+        for (n, fd) in [fd, other].into_iter().enumerate() {
+            let entry = u64::from(fd) | u64::from(PRI) << 32;
+            f.mem
+                .write_u64(GuestAddr(DATA + 64 + 8 * n as u64), entry)
+                .unwrap();
+        }
+        let hub = Arc::clone(&f.kernel.files.readiness);
+        let (fds, host) = (Arc::clone(&f.kernel.files.fds), Arc::clone(&f.host));
+        let _old = kept.then_some(old);
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            // By way of one without such changes, where `between` says so.
+            let other: Arc<dyn paludarium_host::FileHandle> = Arc::new(Unheard {
+                once: true,
+                ..Unheard::default()
+            });
+            let put = {
+                let fds = Arc::clone(&fds);
+                move |file| fds.lock().unwrap().get_mut(&fd).unwrap().file = file
+            };
+            put(if between { other } else { new.clone() });
+            hub.changed();
+            let next = Arc::clone(&host);
+            *host.action.lock().unwrap() = Some(Box::new(move || {
+                put(new.clone());
+                hub.changed();
+                *next.action.lock().unwrap() = Some(Box::new(move || {
+                    new.mask.store(PRI, Ordering::SeqCst);
+                    hub.changed();
+                }));
+            }));
+        }));
+        let row = (kept, between);
+        assert_eq!(f.ret(7, [DATA + 64, 2, 20, 0, 0, 0]), 1, "{row:?}");
+        assert_eq!(f.host.now.load(Ordering::SeqCst), 0, "{row:?}");
+        let found = f.mem.read_u64(GuestAddr(DATA + 64)).unwrap();
+        assert_eq!(found >> 48, u64::from(PRI), "{row:?}");
+    }
+}
+
+/// A timer's signal that only the mask of a `ppoll` or a `pselect6` lets in,
+/// and that ends the process, ends it though a file is ready by then. One
+/// that is caught waits, blocked again, for the call that found the file.
+#[test]
+fn a_timer_ends_a_masked_poll_that_finds_a_file_ready() {
+    const PRI: u32 = 2;
+    for (call, how) in [271, 270]
+        .into_iter()
+        .flat_map(|call| ["ends", "caught"].map(|how| (call, how)))
+    {
+        let mut f = Fixture::new();
+        let file = Arc::new(Unheard::default());
+        let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
+        f.thread.state.signal_mask = signals::bit(14);
+        if how == "caught" {
+            let action = SignalAction {
+                handler: DATA + 0x1000,
+                flags: 0x4000000,
+                restorer: DATA + 0x1010,
+                mask: 0,
+            };
+            f.thread.state.signal_actions.insert(14, action);
+            f.kernel.group.set_action(14, action);
+        }
+        f.kernel.group.set_timer(signals::RealTimer {
+            deadline: Some(5_000_000),
+            interval: 0,
+        });
+        // No signal, and for `pselect6` where it is.
+        for (at, value) in [(0x100, 0), (0x108, DATA + 0x100), (0x110, 8)] {
+            f.mem.write_u64(GuestAddr(DATA + at), value).unwrap();
+        }
+        let args = if call == 271 {
+            let entry = fd | u64::from(PRI) << 32;
+            f.mem.write_u64(GuestAddr(DATA + 64), entry).unwrap();
+            [DATA + 64, 1, 0, DATA + 0x100, 8, 0]
+        } else {
+            f.mem.write_u64(GuestAddr(DATA + 64), 1 << fd).unwrap();
+            [fd + 1, 0, 0, DATA + 64, 0, DATA + 0x108]
+        };
+        let hub = Arc::clone(&f.kernel.files.readiness);
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            file.mask.store(PRI, Ordering::SeqCst);
+            hub.changed();
+        }));
+        if how == "caught" {
+            assert_eq!(f.ret(call, args), 1, "{call} {how}");
+            assert_eq!(f.thread.state.signal_mask, signals::bit(14), "{call}");
+            // It waits for the process again (`rt_sigpending`).
+            assert_eq!(f.ret(127, [DATA + 0x200, 8, 0, 0, 0, 0]), 0);
+            let waits = f.mem.read_u64(GuestAddr(DATA + 0x200)).unwrap();
+            assert_eq!(waits, signals::bit(14), "{call}");
+        } else {
+            crate::syscalls::LOOKS.set(0);
+            let next = f.next(call, args);
+            assert_eq!(next, Next::Exit(ExitStatus::Signaled(14)), "{call}");
+            assert_eq!(crate::syscalls::LOOKS.get(), 1, "{call}");
+        }
+        assert_eq!(f.host.now.load(Ordering::SeqCst), 5_000_000, "{call}");
+    }
+}
+
+/// A signal that comes as the time of a `ppoll` or a `pselect6` runs out is
+/// the answer, not the time: its handler runs though only the wait's mask lets
+/// it in.
+#[test]
+fn a_signal_goes_before_the_time_of_a_wait_that_finds_nothing() {
+    for call in [271, 270] {
+        let mut f = Fixture::new();
+        let file = Arc::new(Unheard::default());
+        let fd = u64::from(f.kernel.files.install(file, false, 1024).unwrap());
+        f.thread.state.signal_mask = signals::bit(14);
+        // Where the handler runs.
+        f.thread.cpu.gpr[reg::RSP] = DATA + 0x4000;
+        let action = SignalAction {
+            handler: DATA + 0x1000,
+            flags: 0x4000000,
+            restorer: DATA + 0x1010,
+            mask: 0,
+        };
+        f.thread.state.signal_actions.insert(14, action);
+        f.kernel.group.set_action(14, action);
+        f.kernel.group.set_timer(signals::RealTimer {
+            deadline: Some(5_000_000),
+            interval: 0,
+        });
+        for (at, value) in [
+            (0x100, 0),
+            (0x108, DATA + 0x100),
+            (0x110, 8),
+            (0x118, 0),
+            (0x120, 5_000_000),
+        ] {
+            f.mem.write_u64(GuestAddr(DATA + at), value).unwrap();
+        }
+        let time = DATA + 0x118;
+        let args = if call == 271 {
+            let entry = fd | 2 << 32;
+            f.mem.write_u64(GuestAddr(DATA + 64), entry).unwrap();
+            [DATA + 64, 1, time, DATA + 0x100, 8, 0]
+        } else {
+            f.mem.write_u64(GuestAddr(DATA + 64), 1 << fd).unwrap();
+            [fd + 1, 0, 0, DATA + 64, time, DATA + 0x108]
+        };
+        let interrupted = Errno(4).to_syscall_return();
+        assert_eq!(f.ret(call, args), interrupted, "{call}");
+        assert_eq!(f.thread.cpu.rip, GuestAddr(DATA + 0x1000), "{call}");
+        assert_eq!(f.host.now.load(Ordering::SeqCst), 5_000_000, "{call}");
+    }
+}
+
+/// A poll reads its array once: what is written there while it sleeps changes
+/// neither what it waits for nor its answer, so an event told of only once is
+/// not lost. It writes `revents` at its first look and as it ends, for a file
+/// or its time, and leaves what another call wrote there between them.
+#[test]
+fn a_poll_reads_its_array_once() {
+    for ready in [true, false] {
+        let mut f = Fixture::new();
+        let keyed = Arc::new(Unheard::default());
+        let once = Arc::new(Unheard {
+            once: true,
+            ..Unheard::default()
+        });
+        // A shared page, which the copy below writes for the poll to see.
+        let array = f.ret(9, [0, 0x1000, 3, 0x21, u64::MAX, 0]);
+        assert!((array as i64) > 0);
+        for (n, (file, events)) in [(keyed.clone(), 2), (once.clone(), 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let fd = f.kernel.files.install(file, false, 1024).unwrap();
+            let entry = u64::from(fd) | events << 32 | 0x7777 << 48;
+            f.mem
+                .write_u64(GuestAddr(array + 8 * n as u64), entry)
+                .unwrap();
+        }
+        let other = f.mem.fork().unwrap();
+        let hub = Arc::clone(&f.kernel.files.readiness);
+        let host = Arc::clone(&f.host);
+        let revents = move |other: &AddressSpace| {
+            [array, array + 8].map(|at| {
+                let mut entry = [0; 8];
+                other.read(GuestAddr(at), &mut entry).unwrap();
+                u16::from_le_bytes([entry[6], entry[7]])
+            })
+        };
+        *f.host.action.lock().unwrap() = Some(Box::new(move || {
+            assert_eq!(revents(&other), [0; 2]);
+            for at in [array, array + 8] {
+                let taken = 0x5555 << 48 | 0xffff_ffff_u64;
+                other.write(GuestAddr(at), &taken.to_le_bytes()).unwrap();
+            }
+            // A wake-up that the first file's wait hears, with nothing there.
+            keyed.heard.fetch_add(1, Ordering::SeqCst);
+            hub.changed();
+            *host.action.lock().unwrap() = Some(Box::new(move || {
+                assert_eq!(revents(&other), [0x5555; 2]);
+                once.mask.store(u32::from(ready), Ordering::SeqCst);
+                hub.changed();
+            }));
+        }));
+        let found = u64::from(ready);
+        crate::syscalls::LOOKS.set(0);
+        assert_eq!(f.ret(7, [array, 2, 20, 0, 0, 0]), found);
+        assert_eq!(crate::syscalls::LOOKS.get(), 3);
+        let slept = if ready { 0 } else { 20_000_000 };
+        assert_eq!(f.host.now.load(Ordering::SeqCst), slept);
+        let word = |n: u64| f.mem.read_u64(GuestAddr(array + 8 * n)).unwrap();
+        assert_eq!(
+            [word(0), word(1)],
+            [0xffff_ffff, found << 48 | 0xffff_ffff],
+            "{ready}"
+        );
+    }
+}
+
+/// A poll that cannot write its array fails before it sleeps, whether a file
+/// is ready or not.
+#[test]
+fn a_poll_that_cannot_write_its_array_fails_at_once() {
+    for ready in [0, 1] {
+        let mut f = Fixture::new();
+        let file = Arc::new(Unheard::default());
+        file.mask.store(ready, Ordering::SeqCst);
+        let fd = f.kernel.files.install(file, false, 1024).unwrap();
+        let array = f.ret(9, [0, 0x1000, 3, 0x22, u64::MAX, 0]);
+        f.mem
+            .write_u64(GuestAddr(array), u64::from(fd) | 1 << 32)
+            .unwrap();
+        assert_eq!(f.ret(10, [array, 0x1000, 1, 0, 0, 0]), 0);
+        assert_eq!(
+            f.ret(7, [array, 1, 20, 0, 0, 0]),
+            Errno::EFAULT.to_syscall_return()
+        );
+        assert_eq!(f.host.now.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// As a signal or another thread's exit ends the process, or another thread's
+/// `execve` the thread, a poll or a select neither looks again nor writes: a
+/// thread that would serve a fault of that write may be gone. A tracer's
+/// interruption ends it with what it finds.
+#[test]
+fn a_poll_looks_no_more_as_its_process_or_its_thread_ends() {
+    const PRI: u32 = 2;
+    for call in [7, 23] {
+        for ends in ["killed", "exit", "execve", "tracer"] {
+            let mut f = Fixture::new();
+            let file = Arc::new(Unheard::default());
+            let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
+            let at = DATA + 64;
+            let (asked, args, found) = if call == 7 {
+                let entry = fd | u64::from(PRI) << 32;
+                let found = entry | u64::from(PRI) << 48;
+                (entry, [at, 1, u64::MAX, 0, 0, 0], found)
+            } else {
+                // Another in the set, which is not ready.
+                let still = Arc::new(Unheard::default());
+                let still = u64::from(f.kernel.files.install(still, false, 1024).unwrap());
+                let both = 1 << fd | 1 << still;
+                (both, [still + 1, 0, 0, at, 0, 0], 1 << fd)
+            };
+            f.mem.write_u64(GuestAddr(at), asked).unwrap();
+            f.kernel
+                .group
+                .register(f.thread.tid, Arc::clone(&f.kernel.inbox));
+            let hub = Arc::clone(&f.kernel.files.readiness);
+            let (group, host) = (Arc::clone(&f.kernel.group), Arc::clone(&f.host));
+            let inbox = Arc::clone(&f.kernel.inbox);
+            let other = f.thread.tid + 1;
+            *f.host.action.lock().unwrap() = Some(Box::new(move || {
+                file.mask.store(PRI, Ordering::SeqCst);
+                hub.changed();
+                *host.action.lock().unwrap() = Some(Box::new(move || match ends {
+                    "killed" => group.set_killed(15),
+                    "exit" => group.stop(ExitStatus::Exited(3)),
+                    "execve" => group.begin_exec(other).unwrap(),
+                    _ => inbox.interrupt(),
+                }));
+            }));
+            crate::syscalls::LOOKS.set(0);
+            let next = f.next(call, args);
+            let right = match ends {
+                "killed" => Next::Exit(ExitStatus::Signaled(15)),
+                "exit" => Next::Exit(ExitStatus::Exited(3)),
+                "execve" => Next::Exit(ExitStatus::Exited(0)),
+                _ => Next::Resume,
+            };
+            assert_eq!(next, right, "{call} {ends}");
+            let (looks, holds) = if ends == "tracer" {
+                (2, found)
+            } else {
+                (1, asked)
+            };
+            assert_eq!(crate::syscalls::LOOKS.get(), looks, "{call} {ends}");
+            assert_eq!(f.mem.read_u64(GuestAddr(at)), Ok(holds), "{call} {ends}");
+        }
+    }
+}
+
+/// `select` finds which descriptors are open with no poll of them, which
+/// would take an event told of only once.
+#[test]
+fn a_select_finds_an_event_told_once() {
+    let mut f = Fixture::new();
+    let file = Arc::new(Unheard {
+        once: true,
+        ..Unheard::default()
+    });
+    let fd = u64::from(f.kernel.files.install(file.clone(), false, 1024).unwrap());
+    f.mem.write_u64(GuestAddr(DATA + 16), 0).unwrap();
+    f.mem.write_u64(GuestAddr(DATA + 24), 0).unwrap();
+    for (mask, found) in [(1, 1), (0, 0)] {
+        file.mask.fetch_or(mask, Ordering::SeqCst);
+        f.mem.write_u64(GuestAddr(DATA), 1 << fd).unwrap();
+        assert_eq!(f.ret(23, [fd + 1, DATA, 0, 0, DATA + 16, 0]), found);
+        assert_eq!(f.mem.read_u64(GuestAddr(DATA)), Ok(found << fd));
     }
 }

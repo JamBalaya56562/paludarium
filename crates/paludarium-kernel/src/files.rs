@@ -13383,6 +13383,9 @@ impl FileHandle for DetachedRoot {
     fn keyed_wakeups(&self) -> bool {
         self.file.keyed_wakeups()
     }
+    fn wakes_heard(&self, events: u32) -> Option<u64> {
+        self.file.wakes_heard(events)
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         if self.own {
             Some(self)

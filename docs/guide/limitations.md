@@ -2884,17 +2884,21 @@ still follow 7.0 and are moving to master
   write of a netlink socket, a write to the guest's standard output, a read of a
   userfaultfd, an open of a FIFO, and a file lock.
 - **A signal that comes as a call's own time is up**: calls with a time limit
-  give `EINTR` here, but for a sleep on a CPU clock, which gives 0. On Linux 7.4 a receive from an `AF_UNIX` datagram or sequenced-packet
-  socket, TCP or UDP, an `accept` and a stream write of an `AF_UNIX` socket, all
-  with a time limit of the socket, and a `semtimedop` give `EAGAIN`, and an
-  `epoll_wait` gives 0. This is being implemented. A terminal read with `VTIME`,
-  a futex wait, `rt_sigtimedwait` and a sleep were not compared.
-- **`O_NONBLOCK` set while a call waits**: most blocked calls on a file or socket
-  look at the flag every 10 ms here, and end once it is set, mostly with
-  `EAGAIN`, as reads, writes, `accept` and `connect` do. On Linux time alone does
-  not make them look. With a signal, on Linux 7.4 a write to a pipe and a read of
-  a terminal, inotify or fanotify looked at the flag again and gave `EAGAIN`, and
-  the other kinds compared gave `EINTR`. This is being implemented.
+  give `EINTR` here, but for a sleep on a CPU clock, which gives 0. On Linux 7.4
+  a receive from an `AF_UNIX` datagram or sequenced-packet socket, TCP or UDP, an
+  `accept` and a stream write of an `AF_UNIX` socket, all with a time limit of
+  the socket, and a `semtimedop` give `EAGAIN`, and an `epoll_wait` gives 0. This
+  is being implemented. Other calls were not compared, such as a TCP write or
+  `connect`, a receive from a netlink socket, `io_uring_enter`, a terminal read
+  with `VTIME`, a futex wait, `rt_sigtimedwait` and a sleep.
+- **`O_NONBLOCK` set while a call waits**: most blocked calls on a file or
+  socket look at the flag every 10 ms here, and end once it is set, mostly with
+  `EAGAIN`, as reads, `accept`, `connect` and most writes do. A write or send
+  that waits for room in the send buffer of its own `AF_UNIX` socket, and a send
+  on a netlink socket, sleep on. On Linux time alone does not make a call look.
+  With a signal, on Linux 7.4 a write to a pipe and a read of a terminal,
+  inotify or fanotify looked at the flag again and gave `EAGAIN`, and the other
+  kinds compared gave `EINTR`. This is being implemented.
 - **Notification pipes**: there are no watch queues, so `pipe2` and
   io_uring's `IORING_OP_PIPE` with `O_NOTIFICATION_PIPE` give `EINVAL`,
   where Linux built with `CONFIG_WATCH_QUEUE` makes a pipe that key and
@@ -2918,6 +2922,33 @@ still follow 7.0 and are moving to master
   one sent to the thread waits, the process ends by that signal, as on Linux.
   In some cases, as of a traced thread, the thread may still go on, or run the
   instruction again, without the signal.
+- **A descriptor closed or replaced under a wait**: Linux's `poll` and
+  `select` wait for the files their descriptors named as they began, until one
+  of those wakes them. Here a wait looks at what a descriptor names by then at
+  every change, but for one that Linux passes by (see Features), and from the
+  moment such a one names another file or none. So it can return for the new
+  file, or with `POLLNVAL` for a closed descriptor, where Linux's sleeps on.
+- **When a `poll` writes its array**: Linux's writes each `revents` as the
+  call ends, and only then finds that it cannot (`EFAULT`). Here one that has to
+  wait also writes zeros before it sleeps. So another thread or process can see
+  those meanwhile, and a `poll` of an array that cannot be written fails at
+  once.
+- **A `poll` or a `select` as its process ends**: Linux's call looks at its
+  files once more, and writes what is ready to its array or its sets, which
+  another process can see in shared memory. Here it does not once the end is
+  decided, as by a signal that dumps no core, the memory limit or another
+  thread's exit, nor as another thread's `execve` ends its thread: a `poll`'s
+  zeros and a `select`'s sets stay as they were.
+- **A timer's signal and a tracer, in a `ppoll` or a `pselect6`**: for a signal
+  that only the call's mask lets in, and whose default is to end the process
+  without a core dump, Linux asks whether the thread it is sent to is traced, which is the leader for
+  `ITIMER_REAL`. If it is, nothing ends: the call looks at its files once more
+  and returns one that is ready, such as a terminal after a change that did not
+  wake the wait, and the signal stays blocked. If it is not, the process ends,
+  also where the thread that waits is traced. Here the call gives `EINTR`
+  without that look, and the thread that waits takes the signal: if it is
+  traced, its tracer is told and may cancel the signal, and if it is not, the
+  process ends, also where the leader is traced.
 - **When a timer's signal is decided, in part**: Linux 7.4 decides as a
   signal is sent, once, whether it ends its process, by the actions and
   masks of that moment and after what the signals before it did. Every
