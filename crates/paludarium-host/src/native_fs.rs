@@ -1,5 +1,5 @@
 //! Native filesystem operations relative to a retained directory capability.
-use crate::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs};
+use crate::{DirectoryEntry, FileHandle, FileStat, FsStats, HostFs, New};
 #[cfg(windows)]
 use cap_fs_ext::OpenOptionsMaybeDirExt;
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -127,16 +127,20 @@ fn record_owner(key: Key, uid: Option<u32>, gid: Option<u32>) {
         entry.1 = gid;
     }
 }
-/// A file just made at `key`, in a directory of `parent`: root's, or in a
-/// set-group-ID directory its group, as on Linux, until the kernel gives it
-/// its maker's IDs. An inode the host reuses for it may still have the
-/// owner of the file that had it, which this drops.
-fn made(key: Key, parent: Option<&FileStat>) {
+/// Records a file just made at `key` as `new` says, or with `group` where the
+/// directory it is in gives one ([`group_given`]). An inode the host reuses for
+/// it may still have the owner of the file that had it, which this replaces.
+fn made(key: Key, group: Option<u32>, new: New) {
     let mut owners = owners();
-    match parent.filter(|p| p.mode & 0o2000 != 0 && p.gid != 0) {
-        Some(p) => owners.insert(key, (0, p.gid)),
-        None => owners.remove(&key),
+    match (new.uid, group.unwrap_or(new.gid)) {
+        (0, 0) => owners.remove(&key),
+        owner => owners.insert(key, owner),
     };
+}
+/// The group that a directory of the mode `mode` and the group `gid` gives what
+/// is made in it, if any (its set-group-ID bit).
+fn group_given(mode: u32, gid: u32) -> Option<u32> {
+    (mode & 0o2000 != 0).then_some(gid)
 }
 /// The [`Key`] of an open host file.
 fn file_key(file: &std::fs::File) -> Result<Key, Errno> {
@@ -426,7 +430,7 @@ pub struct NativeFs {
 }
 impl NativeFs {
     /// [`HostFs::open`] of a file, not of a symbolic link itself.
-    fn open_file(&self, p: &[u8], f: u32, m: u32) -> Result<NativeFile, Errno> {
+    fn open_file(&self, p: &[u8], f: u32, new: New) -> Result<NativeFile, Errno> {
         let mut o = OpenOptions::new();
         // Windows requires an explicit directory-capable open. The existing
         // post-open metadata check still enforces Linux O_DIRECTORY.
@@ -435,10 +439,8 @@ impl NativeFs {
         #[cfg(unix)]
         {
             use cap_std::fs::OpenOptionsExt;
-            o.mode(m);
+            o.mode(new.mode);
         }
-        #[cfg(not(unix))]
-        let _ = m;
         // An open of a directory never empties a file, whatever is there.
         let truncates = f & 512 != 0 && f & 65536 == 0;
         o.read(f & 3 != 1)
@@ -518,7 +520,7 @@ impl NativeFs {
             }
         }
         if !existed {
-            self.made_key(file_key(&file)?, p);
+            made(file_key(&file)?, self.group_above(p), new);
         }
         #[cfg(windows)]
         if empties {
@@ -532,15 +534,15 @@ impl NativeFs {
     /// writing and then does neither. The host's file is open only to read:
     /// open for writing it would keep the host from running the file.
     #[cfg(unix)]
-    fn open_for_neither(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_for_neither(&self, p: &[u8], f: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         const O_RDWR: u32 = 2;
         let to_read = f & !(3 | 64 | 128 | 512);
-        let asked = match self.open_file(p, f & !3 | O_RDWR, m) {
+        let asked = match self.open_file(p, f & !3 | O_RDWR, new) {
             // A program that runs refuses writers alone.
             Err(ETXTBSY) if f & 512 == 0 => None,
             asked => Some(asked?),
         };
-        let kept = match (self.open_file(p, to_read, 0), asked) {
+        let kept = match (self.open_file(p, to_read, 0.into()), asked) {
             (Ok(file), None) => file,
             (Err(e), None) => return Err(e),
             (Ok(file), Some(asked)) if file.same_as(&asked)? => file,
@@ -613,24 +615,24 @@ impl NativeFs {
         let name = path.split_off(path.iter().rposition(|&b| b == b'/')? + 1);
         (!name.is_empty()).then(|| std::ffi::OsString::from_vec(name))
     }
-    /// [`made`] for the file just made at `p`; one that is gone already
-    /// has nothing to drop.
-    fn made(&self, p: &[u8]) {
+    /// [`made`] for the file just made at `p`, which is `new`'s; one that is
+    /// gone already has nothing to record.
+    fn made(&self, p: &[u8], new: New) {
         if let Ok(key) = self.key(p, false) {
-            self.made_key(key, p);
+            made(key, self.group_above(p), new);
         }
     }
-    /// [`made`] for the file `key`, just made at `p` or at the target of a
-    /// symbolic link there, in `p`'s directory.
-    fn made_key(&self, key: Key, p: &[u8]) {
+    /// The group of the directory that `p` is in, if that gives it to what is
+    /// made there ([`group_given`]).
+    fn group_above(&self, p: &[u8]) -> Option<u32> {
         let parent = match p.iter().rposition(|b| *b == b'/') {
             Some(i) => &p[..i],
             None => &b"."[..],
         };
         let parent = self
             .metadata(if parent.is_empty() { b"." } else { parent }, true)
-            .ok();
-        made(key, parent.as_ref());
+            .ok()?;
+        group_given(parent.mode, parent.gid)
     }
 }
 struct NativeFile {
@@ -1165,12 +1167,13 @@ impl FileHandle for NativeFile {
 }
 /// On a Linux host, a node of type `kind` (a socket or a FIFO) made with
 /// `mknodat` in the mounted directory, with exactly the permission bits of
-/// `m` where `/proc` is mounted (otherwise the host's umask takes some away).
+/// `new` where `/proc` is mounted (otherwise the host's umask takes some away),
+/// and `new`'s.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn make_node(
     fs: &NativeFs,
     p: &[u8],
-    m: u32,
+    new: New,
     kind: rustix::fs::FileType,
 ) -> Result<FileStat, Errno> {
     use rustix::fs::{FileType, Mode, OFlags};
@@ -1181,7 +1184,7 @@ fn make_node(
         None => fs.root.try_clone(),
     }
     .map_err(err)?;
-    let mode = Mode::from_raw_mode(m & 0o7777);
+    let mode = Mode::from_raw_mode(new.mode & 0o7777);
     let fail = |e: rustix::io::Errno| err(e.into());
     rustix::fs::mknodat(&dir, name, kind, mode, 0).map_err(fail)?;
     // The umask took bits away. The node itself, not whatever its name
@@ -1202,7 +1205,7 @@ fn make_node(
     // the bits the host's umask left it, still a node that works.
     let own = format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&node));
     let _ = rustix::fs::chmod(own.as_str(), mode);
-    fs.made(p);
+    fs.made(p, new);
     fs.metadata(p, false)
 }
 
@@ -1272,15 +1275,19 @@ impl NativeFs {
 }
 impl HostFs for NativeFs {
     /// A file with no name in the directory `dir`, with the access and
-    /// `O_APPEND` of `flags` and exactly the permission bits of `mode`. On
+    /// `O_APPEND` of `flags` and exactly the permission bits of `new`. On
     /// a Linux host, the host's own `O_TMPFILE` (and `O_EXCL`), which gives
     /// `EOPNOTSUPP` where its file system makes none; on a macOS host, a
     /// file with a [`Hidden`] name.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn tmpfile(&self, dir: &[u8], flags: u32, mode: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn tmpfile(&self, dir: &[u8], flags: u32, new: New) -> Result<Arc<dyn FileHandle>, Errno> {
         use rustix::fs::{Mode, OFlags};
         let dir = if dir.is_empty() { b"." } else { dir };
         let parent = self.root.open_dir(path(dir)?).map_err(err)?;
+        // The directory's by the handle the file is made with, not by a name
+        // that may be another's by then.
+        let above = parent.dir_metadata().map_err(err)?;
+        let above = (cap_key(&above)?, cap_stat(above)?.mode);
         let mut own = OFlags::CLOEXEC
             | match flags & 3 {
                 0 => OFlags::RDONLY,
@@ -1355,13 +1362,19 @@ impl HostFs for NativeFs {
                 linkable,
             }
         };
-        made(key, self.metadata(dir, true).ok().as_ref());
+        #[cfg(test)]
+        files_tests::AFTER_TMPFILE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+        made(key, group_given(above.1, owner_of(above.0).1), new);
         let handle = NativeFile {
             #[cfg(target_os = "macos")]
             hidden: Some(hidden),
             ..NativeFile::new(file, flags)
         };
-        FileHandle::set_mode(&handle, mode)?;
+        FileHandle::set_mode(&handle, new.mode)?;
         Ok(Arc::new(handle))
     }
     /// The name `new` for `file`, which has none: on a Linux host as the
@@ -1416,7 +1429,7 @@ impl HostFs for NativeFs {
             Ok(())
         }
     }
-    fn open(&self, p: &[u8], f: u32, m: u32) -> Result<Arc<dyn FileHandle>, Errno> {
+    fn open_as(&self, p: &[u8], f: u32, m: New) -> Result<Arc<dyn FileHandle>, Errno> {
         if f & (64 | 65536) == 64 | 65536 {
             return Err(Errno::EINVAL);
         }
@@ -1655,28 +1668,26 @@ impl HostFs for NativeFs {
     /// ([`make_node`]). Other hosts cannot make one inside the mount without
     /// root (macOS) or at all, so it stays `EPERM` there.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn make_socket(&self, p: &[u8], m: u32) -> Result<FileStat, Errno> {
-        make_node(self, p, m, rustix::fs::FileType::Socket)
+    fn make_socket(&self, p: &[u8], new: New) -> Result<FileStat, Errno> {
+        make_node(self, p, new, rustix::fs::FileType::Socket)
     }
     /// On a Linux host, a FIFO made in the mounted directory ([`make_node`]);
     /// `EPERM` elsewhere, as for a socket.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn make_fifo(&self, p: &[u8], m: u32) -> Result<FileStat, Errno> {
-        make_node(self, p, m, rustix::fs::FileType::Fifo)
+    fn make_fifo(&self, p: &[u8], new: New) -> Result<FileStat, Errno> {
+        make_node(self, p, new, rustix::fs::FileType::Fifo)
     }
-    fn mkdir(&self, p: &[u8], m: u32) -> Result<(), Errno> {
+    fn mkdir_as(&self, p: &[u8], new: New) -> Result<(), Errno> {
         let builder = cap_std::fs::DirBuilder::new();
         #[cfg(unix)]
         let builder = {
             let mut builder = builder;
             use cap_std::fs::DirBuilderExt;
-            builder.mode(m);
+            builder.mode(new.mode);
             builder
         };
-        #[cfg(not(unix))]
-        let _ = m;
         self.root.create_dir_with(path(p)?, &builder).map_err(err)?;
-        self.made(p);
+        self.made(p, new);
         Ok(())
     }
     fn unlink(&self, p: &[u8], d: bool) -> Result<(), Errno> {
@@ -1742,7 +1753,7 @@ impl HostFs for NativeFs {
             .hard_link(path(a)?, &self.root, path(b)?)
             .map_err(link_err)
     }
-    fn symlink(&self, a: &[u8], b: &[u8]) -> Result<(), Errno> {
+    fn symlink_as(&self, a: &[u8], b: &[u8], new: New) -> Result<(), Errno> {
         #[cfg(not(windows))]
         {
             self.root.symlink(path(a)?, path(b)?).map_err(err)?;
@@ -1770,7 +1781,7 @@ impl HostFs for NativeFs {
             }
             .map_err(err)?;
         }
-        self.made(b);
+        self.made(b, new);
         Ok(())
     }
     fn readlink(&self, p: &[u8]) -> Result<Vec<u8>, Errno> {
@@ -2072,6 +2083,13 @@ mod files_tests {
         pub(super) static AFTER_CHECK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    thread_local! {
+        /// Run by `tmpfile` on this thread once it made its file, before it
+        /// records the owner.
+        pub(super) static AFTER_TMPFILE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
     /// The position remembered for `file`, if any, is where the host has it,
     /// and `lseek` tells the same and has it remembered.
     fn agrees(file: &Arc<dyn FileHandle>, after: &str) -> u64 {
@@ -2254,7 +2272,8 @@ mod files_tests {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         ways.push((
             "unnamed",
-            fs.tmpfile(b".", 0o20200000 | 3 | APPEND, 0o600).unwrap(),
+            fs.tmpfile(b".", 0o20200000 | 3 | APPEND, 0o600.into())
+                .unwrap(),
         ));
         #[cfg(target_os = "linux")]
         for (what, flags) in [("again", 3), ("again, appending", 3 | APPEND)] {
@@ -2409,7 +2428,10 @@ mod files_tests {
             assert_eq!(held.reopen(3 | 512).is_ok(), readable);
             let len = std::fs::metadata(root.join("w")).unwrap().len();
             assert_eq!(len, if readable { 0 } else { 5 });
-            to_read(&fs.tmpfile(b"dir", TMPFILE | 3, 0o600).unwrap(), "unnamed");
+            to_read(
+                &fs.tmpfile(b"dir", TMPFILE | 3, 0o600.into()).unwrap(),
+                "unnamed",
+            );
         }
         let _ = TMPFILE;
         to_read(&fs.open(b"f", 3 | 512, 0).unwrap(), "emptied");
@@ -2436,7 +2458,7 @@ mod files_tests {
         ));
         std::fs::create_dir_all(base.join("root/dir")).unwrap();
         let fs = Arc::new(NativeFs::new(&base.join("root")).unwrap());
-        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o600).unwrap();
+        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o600.into()).unwrap();
         fs.link_file(&*file, b"dir/a").unwrap();
         let (checked, start) = std::sync::mpsc::channel();
         let removed = Arc::new(AtomicBool::new(false));
@@ -2573,7 +2595,7 @@ mod files_tests {
             names.sort();
             names
         };
-        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o640).unwrap();
+        let file = fs.tmpfile(b"dir", TMPFILE | 2, 0o640.into()).unwrap();
         let made = file.stat().unwrap();
         assert_eq!((made.mode, made.links), (0o100640, 0));
         assert!(names(&fs).is_empty());
@@ -2592,7 +2614,9 @@ mod files_tests {
         fs.unlink(b"dir/b", false).unwrap();
         assert_eq!(file.stat().unwrap().links, 0);
         assert_eq!(fs.link_file(&*file, b"dir/c"), Err(Errno::ENOENT));
-        let excl = fs.tmpfile(b"dir", TMPFILE | 2 | 0o200, 0o600).unwrap();
+        let excl = fs
+            .tmpfile(b"dir", TMPFILE | 2 | 0o200, 0o600.into())
+            .unwrap();
         assert_eq!(fs.link_file(&*excl, b"dir/d"), Err(Errno::ENOENT));
         assert!(names(&fs).is_empty());
         // The names a macOS host gives them stay out of the guest's reach.
@@ -2616,13 +2640,13 @@ mod files_tests {
         ));
         std::fs::create_dir_all(base.join("root/dir")).unwrap();
         let fs = NativeFs::new(&base.join("root")).unwrap();
-        let made = fs.make_fifo(b"dir/f", 0o640);
+        let made = fs.make_fifo(b"dir/f", 0o640.into());
         if cfg!(any(target_os = "linux", target_os = "android")) {
             assert_eq!(made.unwrap().mode, 0o010640);
             assert_eq!(fs.metadata(b"dir/f", false).unwrap().mode, 0o010640);
-            assert_eq!(fs.make_fifo(b"dir/f", 0o640), Err(Errno::EEXIST));
-            assert_eq!(fs.make_fifo(b"missing/f", 0o640), Err(Errno::ENOENT));
-            assert!(fs.make_fifo(b"../outside", 0o640).is_err());
+            assert_eq!(fs.make_fifo(b"dir/f", 0o640.into()), Err(Errno::EEXIST));
+            assert_eq!(fs.make_fifo(b"missing/f", 0o640.into()), Err(Errno::ENOENT));
+            assert!(fs.make_fifo(b"../outside", 0o640.into()).is_err());
             assert!(!base.join("outside").exists());
         } else {
             assert_eq!(made, Err(Errno::EPERM));
@@ -2709,15 +2733,18 @@ mod files_tests {
         ));
         std::fs::create_dir_all(base.join("root/dir")).unwrap();
         let fs = NativeFs::new(&base.join("root")).unwrap();
-        let made = fs.make_socket(b"dir/s", 0o751);
+        let made = fs.make_socket(b"dir/s", 0o751.into());
         if cfg!(any(target_os = "linux", target_os = "android")) {
             // The bits as given, whatever the host's umask.
             assert_eq!(made.unwrap().mode, 0o140751);
             assert_eq!(fs.metadata(b"dir/s", false).unwrap().mode, 0o140751);
-            assert_eq!(fs.make_socket(b"dir/s", 0o751), Err(Errno::EEXIST));
-            assert_eq!(fs.make_socket(b"missing/s", 0o751), Err(Errno::ENOENT));
+            assert_eq!(fs.make_socket(b"dir/s", 0o751.into()), Err(Errno::EEXIST));
+            assert_eq!(
+                fs.make_socket(b"missing/s", 0o751.into()),
+                Err(Errno::ENOENT)
+            );
             // A path out of the mount stays out of reach.
-            assert!(fs.make_socket(b"../outside", 0o751).is_err());
+            assert!(fs.make_socket(b"../outside", 0o751.into()).is_err());
             assert!(!base.join("outside").exists());
         } else {
             assert_eq!(made, Err(Errno::EPERM));
@@ -3692,5 +3719,68 @@ mod files_tests {
             "FILES_WINDOWS_SHARING_CONFLICTS={}",
             sharing_conflicts.load(Ordering::Relaxed)
         );
+    }
+    /// What a call makes is its maker's from the call on, but for the group
+    /// that a set-group-ID directory gives.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_made_is_its_makers_at_once() {
+        let x = Fixture::new();
+        let new = New {
+            mode: 0o640,
+            uid: 1000,
+            gid: 1000,
+        };
+        x.fs().mkdir(b"given", 0o755).unwrap();
+        x.fs().set_owner(b"given", true, None, Some(60)).unwrap();
+        x.fs().set_mode(b"given", 0o2775).unwrap();
+        for (dir, group) in [(&b"."[..], 1000), (b"given", 60)] {
+            let at = |name: &str| [dir, b"/", name.as_bytes()].concat();
+            let whose = |name: &str| {
+                let made = x.fs().metadata(&at(name), false).unwrap();
+                (made.uid, made.gid)
+            };
+            let file = x.fs().open_as(&at("file"), 0o102, new).unwrap().stat();
+            assert_eq!(file.map(|file| (file.uid, file.gid)), Ok((1000, group)));
+            x.fs().mkdir_as(&at("dir"), new).unwrap();
+            assert_eq!(whose("dir"), (1000, group));
+            x.fs().symlink_as(b"to", &at("link"), new).unwrap();
+            assert_eq!(whose("link"), (1000, group));
+            if x.fs().make_fifo(&at("fifo"), new).is_ok() {
+                assert_eq!(whose("fifo"), (1000, group));
+            }
+            // One that was there keeps its owner.
+            x.fs().open_as(&at("file"), 0o102, 0o600.into()).unwrap();
+            assert_eq!(whose("file"), (1000, group));
+        }
+    }
+    /// The group that a file without a name takes is that of the directory it
+    /// was made in, whatever has that one's name by then.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_file_without_a_name_takes_the_group_of_the_directory_it_is_in() {
+        let x = Fixture::new();
+        x.fs().mkdir(b"d", 0o755).unwrap();
+        x.fs().set_owner(b"d", true, None, Some(60)).unwrap();
+        x.fs().set_mode(b"d", 0o2775).unwrap();
+        let root = x.base.join("root");
+        let new = New {
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+        };
+        super::files_tests::AFTER_TMPFILE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                std::fs::rename(root.join("d"), root.join("gone")).unwrap();
+                std::fs::create_dir(root.join("d")).unwrap();
+            }));
+        });
+        let file = x.fs().tmpfile(b"d", 2, new);
+        super::files_tests::AFTER_TMPFILE.with(|hook| hook.borrow_mut().take());
+        let Ok(file) = file else {
+            return;
+        };
+        let made = file.stat().unwrap();
+        assert_eq!((made.uid, made.gid), (1000, 60));
     }
 }
