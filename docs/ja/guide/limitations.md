@@ -820,8 +820,15 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   de1c489b57c1）。CI のランナーのカーネルの Linux 7.0 は `ENOPROTOOPT` で断ります。
   差分テストは、これを 7.0 では比べず、最新のカーネルのジョブ（`unix-rights-notrunc`）で
   だけ比べます。ユニットテストでも確かめています。
-- **`SO_SNDBUF` と `SO_RCVBUF` の最大**：ホストの設定によらず、Linux master の既定の
-  `wmem_max` と `rmem_max`（4194304、a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
+- **`SO_SNDBUF` と `SO_RCVBUF` の最大**：ゲストが `/proc/sys/net/core/wmem_max` と
+  `rmem_max` に書くまでは、ホストの設定によらず、Linux master の既定（4194304、
+  a6d4f25888b8）です。CI では、ランナーを同じ値に設定します。
+- **TCP のウィンドウスケールと `rmem_max`**：ゲストが `/proc/sys/net/core/rmem_max` に
+  何を書いても、スケールは 10（`tcp_rmem[2]` の 32 MiB の分）のままです。Linux では、
+  それより大きい `rmem_max` も収める値（14 まで）になります。実装中です。
+- **`accept` が返す `AF_UNIX` のソケットのバッファー**：接続する側のソケットを作ったときの
+  `wmem_default` と `rmem_default` で始まります。Linux では、その `connect` のときの値です。
+  実装中です。
 - **AF_UNIX のソケットのスレッドの pidfd**：`SO_PASSPIDFD_THREAD`・`SCM_PIDFD_THREAD`・
   `SO_PEERPIDFD_THREAD` は Linux master に従います（be3a5e06b9a1、e10899b2a0）。CI の
   ランナーのカーネルの Linux 7.0 にはどれもなく、これらのオプションを `ENOPROTOOPT` で
@@ -2716,7 +2723,7 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   `shared_media`、`route_localnet` は組み込みの値とします。ホストの
   ソケットを使うゲストの最初のネットワーク名前空間には、`/proc/sys/net` がありません。
   `/proc` でその名前のうしろに `..` を付けても、ほかのない名前と同じ `ENOENT` です。
-  ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、
+  ほかでは、`/proc/sys/net` にあるのは、`ip_forward`、`core` の 4 つのバッファーのファイル、
   `fib_multipath_hash_seed`、`fib_multipath_hash_policy`、`fib_multipath_hash_fields`、
   `fib_multipath_use_neigh`、`tcp_shrink_window`、`tcp_notsent_lowat`、`auto_flowlabels`、
   `ip_default_ttl`、`ipv4/neigh` と `ipv6/neigh` の近隣の表のパラメーター、ICMP の制限（`icmp_msgs_per_sec` と

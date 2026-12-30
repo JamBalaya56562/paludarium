@@ -2869,10 +2869,10 @@ pub(crate) fn socket(
     );
     socket.own(c);
     if datagram {
-        // `net.core.rmem_default` and `wmem_default`.
+        let limits = &c.files.readiness.buffers;
         let mut options = socket.options();
-        options.send_buffer = 212_992;
-        options.receive_buffer = 212_992;
+        options.send_buffer = limits.get(crate::net_core::File::SendDefault);
+        options.receive_buffer = limits.get(crate::net_core::File::ReceiveDefault);
     }
     Ok(socket)
 }
@@ -11037,8 +11037,8 @@ struct Arriving<'a> {
 /// has no room for a datagram that takes `size`: where it would go past them
 /// while something waits, as Linux's `__udp_enqueue_schedule_skb` drops it. An
 /// empty buffer takes one of any size, unless `SO_RCVBUF` is over half of
-/// `INT_MAX`. That it stays under without `SO_RCVBUFFORCE`, which is not taken
-/// here, so only the first clause drops for now.
+/// `INT_MAX`, which `net.core.rmem_default` or `rmem_max` near `INT_MAX`
+/// gives. No datagram is that large, so only the first clause drops.
 fn is_full(taken: usize, size: usize, buffer: usize) -> bool {
     taken + size > buffer && (taken > 0 || buffer > (i32::MAX >> 1) as usize)
 }

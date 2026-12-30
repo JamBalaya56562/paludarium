@@ -1001,9 +1001,16 @@ still follow 7.0 and are moving to master
   it with `ENOPROTOOPT`. The differential tests compare it only on the
   latest kernel's job (`unix-rights-notrunc`), not on 7.0, and unit tests
   check it.
-- **The most `SO_SNDBUF` and `SO_RCVBUF` take**: it is the default
-  `wmem_max` and `rmem_max` of Linux master (4194304, a6d4f25888b8), whatever
-  the host sets. CI sets its runners to the same.
+- **The most `SO_SNDBUF` and `SO_RCVBUF` take**: until the guest writes
+  `/proc/sys/net/core/wmem_max` and `rmem_max`, it is their default on Linux
+  master (4194304, a6d4f25888b8), whatever the host sets. CI sets its runners
+  to the same.
+- **A TCP window scale and `rmem_max`**: the scale is 10, for `tcp_rmem[2]`'s
+  32 MiB, whatever the guest wrote to `/proc/sys/net/core/rmem_max`; Linux's
+  covers a larger `rmem_max` too, up to 14. In progress.
+- **The buffers of an accepted `AF_UNIX` socket**: they start as
+  `wmem_default` and `rmem_default` were when the connecting socket was made;
+  on Linux, as they are at its `connect`. In progress.
 - **The thread pidfds of AF_UNIX sockets**: `SO_PASSPIDFD_THREAD`,
   `SCM_PIDFD_THREAD` and `SO_PEERPIDFD_THREAD` follow Linux master
   (be3a5e06b9a1, e10899b2a0); Linux 7.0, the CI runners' kernel, has none
@@ -3391,6 +3398,7 @@ still follow 7.0 and are moving to master
   host's sockets has no `/proc/sys/net` in its first network namespace, and a
   `..` after that name in `/proc` is `ENOENT`, as after any that is not there. Elsewhere
   `/proc/sys/net` has only `ip_forward`,
+  the four buffer files of `core`,
   `fib_multipath_hash_seed`, `fib_multipath_hash_policy`,
   `fib_multipath_hash_fields`, `fib_multipath_use_neigh`,
   `tcp_shrink_window`, `tcp_notsent_lowat`, `auto_flowlabels`, `ip_default_ttl`, the

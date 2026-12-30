@@ -382,6 +382,18 @@ mod linux {
                 );
             }
         }
+        // The net-core-files case writes those files, which only the
+        // machine's first network namespace lets it.
+        if mode == "net-core-files" {
+            use std::os::unix::fs::PermissionsExt;
+            let bits = std::fs::metadata("/proc/sys/net/core/wmem_max")
+                .map_or(0, |file| file.permissions().mode());
+            assert_eq!(
+                bits & 0o200,
+                0o200,
+                "the net-core-files case needs the machine's first network namespace"
+            );
+        }
         // The throttle case sets kernel.perf_event_max_sample_rate, which
         // is the whole kernel's, to 1 while it runs: only where the
         // workflow lets it (CI). The cases run one at a time (`FIXTURE`),
@@ -514,6 +526,13 @@ mod linux {
                         "/inotify-interp",
                         std::fs::read(dir.join("inotify-interp")).unwrap(),
                     )
+            } else {
+                config
+            };
+            // Its sockets and /proc/sys/net are the first network namespace's,
+            // which has none without a policy. This one allows no host.
+            let config = if mode == "net-core-files" {
+                config.with_network(paludarium::NetworkPolicy::new())
             } else {
                 config
             };
@@ -1268,6 +1287,9 @@ mod linux {
         // Makes user namespaces, which Ubuntu leaves without capabilities for
         // a user that is not root.
         namespace_limits => ("namespace-limits", "namespace-limits", root),
+        // Writes net.core's files, with the values they have or bad ones, and
+        // makes a network namespace (CAP_NET_ADMIN, CAP_SYS_ADMIN).
+        net_core_files => ("net-core-files", "net-core-files", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.
         net_dev_counters => ("net-dev-counters", "net-dev-counters", root),
         // Makes network namespaces, and its checks depend on CAP_SYS_ADMIN.

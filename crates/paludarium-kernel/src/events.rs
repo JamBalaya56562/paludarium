@@ -228,7 +228,8 @@ pub(crate) struct ReadinessHub {
     /// How often something changed that any file may depend on, such as a
     /// setting of `/proc/sys`: each epoll then looks at all its files once.
     pub shared: AtomicU64,
-    /// What a socket's buffers may be (`net.core.wmem_max` and `rmem_max`).
+    /// What a socket's buffers are at first and may be, the files of
+    /// `/proc/sys/net/core`.
     pub buffers: crate::net_core::BufferLimits,
 }
 impl ReadinessHub {
