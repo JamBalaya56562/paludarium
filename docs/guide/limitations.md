@@ -2906,6 +2906,10 @@ still follow 7.0 and are moving to master
   `posixtimer_get_target` sends to the thread of the process its interrupt
   finds running, which depends on the CPU the timer was armed on and the one
   each thread runs on.
+- **A fault whose signal is blocked while one like it waits, in part**: where
+  one sent to the thread waits, the process ends by that signal, as on Linux.
+  In some cases, as of a traced thread, the thread may still go on, or run the
+  instruction again, without the signal.
 - **When a timer's signal is decided, in part**: Linux 7.4 decides as a
   signal is sent, once, whether it ends its process, by the actions and
   masks of that moment and after what the signals before it did. Every

@@ -1209,6 +1209,53 @@ fn poll_and_sigaltstack() {
 mod signals_time_tests {
     use super::*;
     include!("signals_time_tests.rs");
+
+    /// A fault whose signal the thread blocks ends it, also with one like it
+    /// waiting, once no other signal is left to take.
+    #[test]
+    fn a_fault_ends_a_thread_that_blocks_a_signal_like_its_own() {
+        let sent = |number| signals::PendingSignal::thread(number, 0);
+        // One of a timer that is no more.
+        let old = signals::PendingSignal {
+            timer: Some(signals::TimerSignal {
+                id: 9,
+                made: 0,
+                overrun: 0,
+                value: 0,
+                seq: 0,
+                periodic: false,
+            }),
+            ..signals::PendingSignal::thread(11, -2)
+        };
+        let fault = ExitReason::PageFault {
+            rip: GuestAddr(DATA),
+            addr: GuestAddr(8),
+            write: false,
+            fetch: false,
+            present: false,
+            mapped: false,
+        };
+        let exit = |number| Next::Exit(ExitStatus::Signaled(number));
+        for (waiting, next) in [
+            (vec![], exit(11)),
+            (vec![sent(11)], exit(11)),
+            (vec![sent(11), sent(8)], exit(8)),
+            (vec![old], Next::Resume),
+        ] {
+            let mut f = fixture();
+            let handled = SignalAction {
+                handler: 0x7000,
+                ..Default::default()
+            };
+            f.kernel.group.set_action(11, handled);
+            f.thread.state.signal_mask = 1 << 10;
+            for signal in &waiting {
+                signals::queue(&mut f.thread.state, signal.clone());
+            }
+            let got = f.kernel.handle(&mut f.thread, &f.mem, fault);
+            assert_eq!(got, next, "{waiting:?}");
+        }
+    }
 }
 
 mod realtime_set_tests {

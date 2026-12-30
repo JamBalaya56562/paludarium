@@ -306,6 +306,34 @@ fn a_signal_reaches_a_guest_that_runs_without_end() {
     assert_eq!(result, Ok(Ok(ExitStatus::Signaled(15))));
 }
 
+/// A fault whose signal the guest blocks, with one like it waiting, ends the
+/// guest and is told.
+#[test]
+fn a_fault_that_meets_a_blocked_signal_is_told() {
+    let code = [
+        0xb8, 14, 0, 0, 0, // mov eax, rt_sigprocmask
+        0x31, 0xff, // xor edi, edi: SIG_BLOCK
+        0xbe, 0, 0x20, 0x40, 0, // mov esi, the data
+        0x31, 0xd2, // xor edx, edx
+        0x41, 0xba, 8, 0, 0, 0, // mov r10d, 8
+        0x0f, 0x05, // syscall
+        0xb8, 200, 0, 0, 0, // mov eax, tkill
+        0xbf, 1, 0, 0, 0, // mov edi, 1
+        0xbe, 11, 0, 0, 0, // mov esi, SIGSEGV
+        0x0f, 0x05, // syscall
+        0x8a, 0x04, 0x25, 8, 0, 0, 0, // mov al, [8]
+    ];
+    let program = tiny_exec(&code, &(1u64 << 10).to_le_bytes());
+    let config = Config::new("/prog", vec![b"prog".to_vec()]).with_file("/prog", program);
+    let s = Arc::new(Session::new(config, Arc::new(RecordingHost::new())).unwrap());
+    assert_eq!(ends(&s), Ok(ExitStatus::Signaled(signal::SIGSEGV)));
+    let detail = s.termination_detail();
+    assert!(
+        matches!(detail, Some(ExitReason::PageFault { .. })),
+        "{detail:?}"
+    );
+}
+
 /// A signal sent before a run waits for it, and what ended one run leaves
 /// nothing for the next.
 #[test]

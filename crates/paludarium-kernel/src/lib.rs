@@ -3331,8 +3331,30 @@ impl Kernel {
             _ => None,
         };
         if let Some(fault) = fault {
+            let number = fault.number;
+            let at = (thread.cpu.rip, thread.cpu.gpr[reg::RSP]);
+            // One like it that the thread blocks takes it in, and would leave
+            // the thread at the same instruction for good. Linux unblocks the
+            // signal as it forces it (`force_sig_info_to_task`), whatever its
+            // action, so the one that waited ends the process. Not if a tracer
+            // has it or stopped it meanwhile, and may have mended the fault.
+            let lost = signals::blocked_like(&thread.state, number).is_some();
+            let stops = thread.state.ptrace.stops;
             signals::queue(&mut thread.state, fault);
-            return self.checkpoint(thread, mem);
+            let next = self.checkpoint(thread, mem);
+            if lost
+                && next == Next::Resume
+                && at == (thread.cpu.rip, thread.cpu.gpr[reg::RSP])
+                && stops == thread.state.ptrace.stops
+                && let Some(waiting) = signals::blocked_like(&thread.state, number)
+                && !self.traced(thread.tid)
+            {
+                self.fixup_robust_unlock(thread, mem);
+                let waiting = signals::take_pending(&mut thread.state, waiting);
+                let siginfo = signals::siginfo(&thread.state, &waiting);
+                return self.terminate_with(thread, number, siginfo);
+            }
+            return next;
         }
         match reason {
             ExitReason::Syscall { .. } => {

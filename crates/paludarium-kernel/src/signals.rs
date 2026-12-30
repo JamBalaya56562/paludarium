@@ -601,6 +601,17 @@ pub(crate) fn queue(process: &mut ThreadState, signal: PendingSignal) {
     }
     process.pending.push(signal);
 }
+/// Where the signal `number` sent to the thread itself waits as the thread
+/// blocks it, which a fault's joins ([`queue`]). Not a timer's, which may be
+/// of an earlier setting and then goes as it is taken.
+pub(crate) fn blocked_like(process: &ThreadState, number: i32) -> Option<usize> {
+    if process.signal_mask & (1 << (number - 1)) == 0 {
+        return None;
+    }
+    process.pending.iter().position(|signal| {
+        signal.number == number && signal.target == PendingTarget::Thread && signal.timer.is_none()
+    })
+}
 /// Sends the calling thread SIGPIPE, as `send_sig` to `current` does.
 pub(crate) fn broken_pipe(c: &mut crate::syscalls::Context<'_>) {
     c.group.send_own((c.tid, c.inbox), c.process, 13);

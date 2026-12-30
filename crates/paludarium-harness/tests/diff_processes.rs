@@ -718,6 +718,7 @@ mod linux {
         bind_gone => ("bind-gone", "bind-gone", root),
         // Mounts in a mount namespace of its own, which needs CAP_SYS_ADMIN.
         bind_source => ("bind-source", "bind-source", root),
+        blocked_fault => ("blocked-fault", "blocked-fault"),
         // Its maps need CAP_BPF.
         bpf_batch => ("bpf-batch", "bpf", root),
         // Its maps need CAP_BPF.
