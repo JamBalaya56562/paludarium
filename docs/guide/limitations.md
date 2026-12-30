@@ -195,9 +195,9 @@ still follow 7.0 and are moving to master
   7.0 drops it). fanotify takes `FAN_REPORT_PIDFD` with `FAN_REPORT_TID` and
   gives the thread's pidfd (17171128513b; 7.0 gives `EINVAL`), and gives a
   pidfd of a process reaped before the read (82c6dd20479b; 7.0 gives
-  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). An extended
-  attribute that a process does not have is `ENODATA` by its pidfd, where 7.0
-  gives 0 for a process that was never given one; the latest kernel's job
+  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). A `trusted.*`
+  extended attribute that a process does not have is `ENODATA` by its pidfd
+  (50704c391fbf), where 7.0 gives 0 for a process that was never given one; the latest kernel's job
   compares this one too (`attribute-never`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
@@ -598,19 +598,18 @@ still follow 7.0 and are moving to master
   and `utimensat` succeed and change nothing, and `stat` does not show the
   time an open file has, where Linux does both while the file's inode is
   cached. A process's directory, which takes no time, shows a modification
-  time of 0, where Linux shows when its inode was made. An open file of
-  `/proc/net` takes no new time by `futimens`
-  (`EPERM`). The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
+  time of 0, where Linux shows when its inode was made. The descriptor of a link opened itself (`O_PATH | O_NOFOLLOW`)
   of a process that has ended differs in two: that of `/proc/<pid>/fd/3` has
   `(deleted)` at the end of its name only once the name is looked up, where Linux's has
   it at once, and `readlinkat` of that of `/proc/<pid>/ns/net` is `ENOENT`,
   where Linux gives `EACCES`. A process that is not dumpable opens its own
   `/proc/self/ns`, where Linux refuses it (`EACCES`). All of these are being
   implemented.
-  A change of mode, owner or times, or a `truncate`, by the link of another
-  process's descriptor (`/proc/<pid>/fd/3`) to a file on a read-only mount of
-  `/proc` does not ask that mount, where Linux refuses it (`EROFS`); this is
-  being implemented.
+  A directory of `/sys` that is open, once its mount was read-only and another
+  covers it or it is detached, is not asked by its descriptor's link in two
+  calls: a change of an extended attribute it does not have is `ENODATA`, where
+  Linux gives `EROFS`, and an open to write is `ENXIO`, where Linux gives
+  `EISDIR`; this is being implemented.
 - **Access and change times**: `stat` and `statx` give 0 for both, whatever
   the file and its file system, a mounted host directory's too: neither
   `utimensat`, a read nor a change of the file's bytes, mode or owner shows
@@ -2554,11 +2553,14 @@ still follow 7.0 and are moving to master
   a terminal's name can still be unmounted by that name once the terminal's
   master is closed, where on Linux the name is gone (`umount2` is `ENOENT`) and
   the devpts below stays in use (`EBUSY`). These are being implemented.
-  A change of the extended attributes, `truncate`, `access` or an exec by a
-  link in `/proc/self/fd` to a file that still has a name there finds the mount
-  by the path the file was opened at, or by where it now is, so a remount or a
-  mount on that path since the open counts, where Linux's keep the file's own
-  mount.
+  A change of the extended attributes, `truncate`, `access` with `X_OK` or an
+  exec by a link in `/proc/self/fd` to a file that still has a name there finds
+  the mount by the path the file was opened at, or by where it now is, so a
+  remount or a mount on that path since the open counts, where Linux's keep the
+  file's own mount. The kernel's own files are asked by the mount they were
+  opened on: those of `/proc` and `/dev` for the extended attributes, and
+  those of `/proc` for `truncate`, but for a message queue, an `fdinfo` file
+  and a thread's `comm`, which still go by the path.
   So does an open by such a link of a file in a host folder where the host is
   not Linux, as such a host opens a file again only by its path. An open by the
   link of an `O_PATH` descriptor of a FIFO that was removed, or that no path
@@ -2721,7 +2723,8 @@ still follow 7.0 and are moving to master
   CI runners' Linux 7.0 gives `EPERM` and `ENODATA`, and an empty
   `security.capability` value is `EINVAL` (0f4a9e682f7f), which 7.0 stores.
   The differential tests compare a socket's attributes on the latest kernel
-  alone; unit tests cover the empty value and who may change a socket's.
+  alone; unit tests cover the empty value and who may change a socket's. Those
+  of a pidfd differ too (see the pidfds above).
 - **Landlock**: the version query gives 12, as in Linux master. Linux 7.0 has
   version 8, so unit tests cover what came later:
   version 9's `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ae97330d1bd6), version 10's

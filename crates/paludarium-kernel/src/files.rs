@@ -3936,7 +3936,10 @@ fn truncate_permission(
     writable: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
-    let setting = opened.is_some() || crate::sysctl::entry(c, p).is_some();
+    let setting = match opened {
+        Some(d) => crate::sysctl::opened_gone(&*d.file).is_some(),
+        None => crate::sysctl::entry(c, p).is_some(),
+    };
     if setting && stat.mode & 0o170000 == 0o100000 {
         writable()?;
         return kernels_permission(c, p, opened, stat, crate::permissions::MAY_WRITE);
@@ -4037,7 +4040,8 @@ fn change_generated_file(
     let follow = follow || p.ends_with(b"/");
     // An open file tells whose it is, of the namespaces it was opened in.
     let stat = match opened {
-        Some(d) => descriptor_stat(c, d)?,
+        // An `fd` whose task is gone has an inode still, though no `stat`.
+        Some(d) => descriptor_stat(c, d).or_else(|_| d.file.stat())?,
         None => generated_stat(c, p, follow)?.ok_or(Errno::ENOENT)?.0,
     };
     let creds = &c.process.credentials;
@@ -5391,7 +5395,7 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     // The descriptor asked about, by its number or through its link.
     let mut held = None;
-    let (stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
+    let (mut stat, at, follow) = if raw.is_empty() && flags & AT_EMPTY_PATH != 0 {
         if dir as i32 == -100 {
             let cwd = c.files.cwd_reached()?;
             (named(c, &cwd, true)?.0, cwd, true)
@@ -5441,9 +5445,16 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
         };
         (stat, p, follow)
     };
-    // Looked up once, as another thread may put another file there.
+    // Looked up once, as another thread may put another file there: what
+    // follows asks the file this look gave, by its own status. One that has
+    // none (its task is gone) is asked by the link, as before.
+    let mut by_held = held.is_some();
     if follow {
         held = linked_descriptor(c, &at)?;
+        if let Some(now) = held.as_ref().and_then(|d| descriptor_stat(c, d).ok()) {
+            stat = now;
+            by_held = true;
+        }
     }
     // Executing a regular file on a `noexec` mount (`path_noexec`): the
     // mount of the file a link in `/proc/self/fd` leads to, not `/proc`'s.
@@ -5483,7 +5494,14 @@ fn may_access(c: &Context<'_>, dir: u64, ptr: u64, mode: u64, flags: u64) -> Res
     // "SuS v2 requires we report a read only fs too": writing a file that
     // is not special.
     if mode & 2 != 0 && matches!(stat.mode & 0o170000, 0o100000 | 0o040000 | 0o120000) {
-        crate::permissions::want_write(c.files, &at, follow)?;
+        // The mount it was opened on, not that of the link, when its own
+        // status was asked. A program's `exe` link asks the link's mount yet
+        // (`limitations.md`).
+        let program = follow && leads_to_program(c, &at);
+        match held.as_ref().filter(|_| by_held && !program) {
+            Some(d) => crate::permissions::want_write_opened(c.files, d)?,
+            None => crate::permissions::want_write(c.files, &at, follow)?,
+        }
     }
     Ok(0)
 }
@@ -5635,7 +5653,8 @@ fn own_file_system(c: &Context<'_>, d: &Descriptor, mounted: bool, mode: u32) ->
     if is_terminal(c, d) {
         return Some(DEVPTS_SUPER_MAGIC);
     }
-    if crate::mqueue::is_queue(&*d.file) || d.path == b"/dev/mqueue" {
+    // As `/dev/mqueue/` too.
+    if crate::mqueue::is_its(&*d.file) || crate::permissions::trimmed(&d.path) == b"/dev/mqueue" {
         return Some(MQUEUE_MAGIC);
     }
     match crate::devices::entry(&d.path) {
@@ -11811,8 +11830,9 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 let generated = |path: &[u8]| Generated::of(path).kernels();
                 // An open setting of `/proc/sys` keeps who may write it, and an
                 // open directory of it is one wherever the caller is by now.
+                // So is one of the kernel's own that knows its mount.
                 if let Some(d) = linked_descriptor(c, &p)?
-                    && crate::sysctl::opened_gone(&*d.file).is_some()
+                    && (truncated_as_held(c, &d) || crate::sysctl::opened_gone(&*d.file).is_some())
                 {
                     enter_own(&d);
                     confined(c)?;
@@ -17543,6 +17563,15 @@ fn reopened_descriptor(
     }
     let stat = descriptor_stat(c, &d)?;
     let left = left_behind(c, &d);
+    // `do_open` asks the mount of a regular file it is to empty before its
+    // `may_open`, and `do_dentry_open` that of one to write after it.
+    let read_only = held_on_mount(&d)
+        && flags & O_PATH == 0
+        && stat.mode & 0o170000 == 0o100000
+        && crate::permissions::want_write_opened(c.files, &d).is_err();
+    if read_only && flags & (0o1000 | 0o200000) == 0o1000 {
+        return Err(Errno(30)); // EROFS
+    }
     // These ask for their task before their mode, as `may_open` finds it
     // (`proc_fdinfo_permission`, `proc_tid_comm_permission`), though they
     // are no directory first.
@@ -17561,6 +17590,17 @@ fn reopened_descriptor(
         return Err(Errno(3)); // ESRCH
     }
     may_open_linked(c, &stat, flags)?;
+    // Access mode 3 takes no write access to the mount.
+    if read_only && paludarium_host::fs::lets_write(flags) {
+        // A setting says who may write it before its mount is asked, as by
+        // its path.
+        let creds = &c.process.credentials;
+        let mask = u64::from(open_mask(flags));
+        if let Some(allowed) = crate::sysctl::opened_permission(&d.file, creds, mask) {
+            allowed?;
+        }
+        return Err(Errno(30)); // EROFS
+    }
     if let Some(held) = left {
         let file = tasks::reopened(c, &d.file, held.entry, flags, stat)?;
         return Ok((file, d.path));
@@ -18493,6 +18533,11 @@ fn linked_descriptor(c: &Context<'_>, p: &[u8]) -> Result<Option<Descriptor>, Er
         _ => Ok(tasks::program(&task).ok_or(Errno::ENOENT)?.descriptor()),
     }
 }
+/// Whether `p` is the `exe` link of the caller or of another process.
+fn leads_to_program(c: &Context<'_>, p: &[u8]) -> bool {
+    matches!(own_entry(c, p), Some(crate::proc::OwnEntry::Exe))
+        || task_path(c, p).is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Exe))
+}
 /// Whether the caller may follow the link at `p` of another process's `cwd`,
 /// `root` or `exe` (`EACCES`), and whether it leads anywhere (`ENOENT`).
 fn may_follow_task_link(c: &Context<'_>, p: &[u8]) -> Result<(), Errno> {
@@ -19287,17 +19332,48 @@ pub(crate) fn new_socket_name(c: &Context<'_>, raw: Vec<u8>) -> Result<(Vec<u8>,
         None => Ok((raw, p)),
     }
 }
+/// Whether the open file `d` is one of the kernel's own that knows the mount
+/// it was opened on, which a change by its link asks: its path may lead to
+/// another by now, or to none in the caller's mount namespace.
+fn held_on_mount(d: &Descriptor) -> bool {
+    d.keeps.is_some()
+        && Generated::of(&d.path).kernels()
+        && !d.file.as_any().is_some_and(|v| v.is::<LinkPath>())
+}
+/// Whether `truncate` by the link of the open file `d` asks the file it holds
+/// ([`held_on_mount`]). Not these, which go by their path as before: the root
+/// of a proc file system, which is a directory before Landlock is asked; a
+/// message queue and their directory, as a queue's size is stored by its path;
+/// and a thread's `comm` and an `fdinfo` file, which ask for their task.
+fn truncated_as_held(c: &Context<'_>, d: &Descriptor) -> bool {
+    use crate::proc::TaskEntry;
+    if !held_on_mount(d)
+        || crate::permissions::trimmed(&d.path) == b"/proc"
+        || crate::mqueue::is_its(&*d.file)
+    {
+        return false;
+    }
+    let task = crate::proc_mounts::viewing(d.proc_view.clone(), || {
+        crate::proc::task_path(&d.path, c.process.pid, c.tid, true)
+    });
+    !task.is_some_and(|held| match held.entry {
+        TaskEntry::DescriptorInfo(_) => true,
+        TaskEntry::Comm => held.tid.is_some(),
+        _ => false,
+    })
+}
 /// [`reached`] for a call that changes the file's mode, owner or times. The
-/// link of a descriptor leads to its file, whose name another mount may show:
-/// `EROFS` when its own mount is read-only, and the file through the
-/// descriptor when only the other one is. An open file of `/proc/net` is
+/// link of a descriptor leads to its file, one of the kernel's own through the
+/// descriptor if that knows its mount ([`held_on_mount`]). Another mount may
+/// show the name of any other: `EROFS` when its own mount is read-only, and the
+/// file through the descriptor when only the other one is. An open file of `/proc/net` is
 /// reached through its descriptor for a new mode or owner (`inode`), as its
 /// path may name that of another network namespace by now, and so is any
-/// file of a task, whose open file has its inode, for the times too, and so is an
-/// open setting or directory of `/proc/sys`, which keeps whose it is. A
+/// file of a task, whose open file has its inode, for the times too, and so is
+/// an open setting or directory of `/proc/sys`, which keeps whose it is. A
 /// symbolic link itself whose name is gone, or another file's, is reached
-/// through its descriptor too. The link of the descriptor is looked up once: the proc file
-/// system its file is in may have no `self` for the caller.
+/// through its descriptor too. The link of the descriptor is looked up once:
+/// the proc file system its file is in may have no `self` for the caller.
 fn reached_to_change(
     c: &Context<'_>,
     p: &[u8],
@@ -19314,7 +19390,8 @@ fn reached_to_change(
     };
     enter_own(&d);
     let any = d.file.as_any();
-    if any.and_then(crate::proc::task_inode).is_some()
+    if held_on_mount(&d)
+        || any.and_then(crate::proc::task_inode).is_some()
         || crate::sysctl::opened_gone(&*d.file).is_some()
         || inode
             && (crate::seq::keeps(&*d.file) || proc_task_gone(&d) || left_behind(c, &d).is_some())
