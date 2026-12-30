@@ -126,6 +126,16 @@ impl Net {
         matches!(self.op, Op::Bind { path: true, .. })
     }
 
+    /// Whether it is a shutdown, or a send or receive that posts nothing but
+    /// its own completion.
+    pub(super) fn moves_once(&self) -> bool {
+        match self.op {
+            Op::Shutdown { .. } => true,
+            Op::Transfer { bundle, zc, .. } => !bundle && !zc && !self.multishot,
+            _ => false,
+        }
+    }
+
     /// The registered buffer a zero-copy send found, which its notification
     /// holds until it posts, whatever its slot has by then.
     pub(super) fn buffer(&self) -> Option<Arc<super::Node>> {

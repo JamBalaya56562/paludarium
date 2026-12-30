@@ -130,6 +130,7 @@ impl Waiting {
                 extra: None,
                 ltimeout: request.ltimeout,
                 next: Vec::new(),
+                worker: false,
             },
             held: std::mem::take(&mut self.held),
             rest: chain,

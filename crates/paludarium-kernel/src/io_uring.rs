@@ -575,11 +575,24 @@ pub(crate) struct Ring {
 struct RingEventfd {
     counter: Arc<dyn FileHandle>,
     /// `IORING_REGISTER_EVENTFD_ASYNC`: only completions an io-wq worker
-    /// posts count, and no request runs on one here.
+    /// posts on Linux count ([`Ring::tell_of_workers`]).
     asynchronous: bool,
     /// The completion queue's tail when it was last told
     /// (`last_cq_tail`): it is told only of new completions.
     last_tail: u32,
+}
+
+impl RingEventfd {
+    /// Adds one to its count.
+    fn signal(&self) {
+        if let Some(counter) = self
+            .counter
+            .as_any()
+            .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        {
+            counter.signal();
+        }
+    }
 }
 
 /// A thread's task work for its rings without
@@ -851,6 +864,8 @@ struct Done {
     /// Its linked timeout ([`Request::ltimeout`]), which is over with it
     /// (`io_disarm_next`).
     ltimeout: Option<u64>,
+    /// An io-wq worker surely ran it to its end on Linux ([`by_worker`]).
+    worker: bool,
     next: Vec<Deferred>,
 }
 
@@ -1348,6 +1363,10 @@ struct Transfer {
     /// (`req->file`, `req->buf_node`): it goes on with them, whatever its
     /// descriptor or slots hold by then.
     found: Option<(crate::files::Descriptor, Option<Arc<Node>>)>,
+    /// With `IOSQE_ASYNC`, whether its file has `O_DIRECT`, as is taken until
+    /// it runs: on Linux the device may complete it later and the thread post
+    /// it, whoever ran it.
+    direct: bool,
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {
@@ -1479,9 +1498,13 @@ impl Ring {
         let mut state = self.state();
         let done = state.deferred.take().unwrap_or_default();
         state.ending = true;
+        let mut by_workers = 0;
         for done in &done {
             if done.post {
+                let room = state.overflow.is_empty();
                 self.post(&mut state, Cqe::request(self.flags, done));
+                // One that finds the queue full does not count.
+                by_workers += u32::from(done.worker && room && state.overflow.is_empty());
             }
         }
         let mut next = Vec::new();
@@ -1510,6 +1533,9 @@ impl Ring {
         }
         state.ending = false;
         self.tell_eventfd(Some(state.cq_tail));
+        if by_workers > 0 {
+            self.tell_of_workers(by_workers);
+        }
         next
     }
 
@@ -1552,12 +1578,21 @@ impl Ring {
             }
             eventfd.last_tail = tail;
         }
-        if let Some(counter) = eventfd
-            .counter
-            .as_any()
-            .and_then(|v| v.downcast_ref::<crate::events::EventCounter>())
+        eventfd.signal();
+    }
+
+    /// Tells the eventfd registered with `IORING_REGISTER_EVENTFD_ASYNC` of
+    /// `n` completions, each of which a worker posts by itself on Linux: as
+    /// though each came once the one before it was told.
+    fn tell_of_workers(&self, n: u32) {
+        let eventfd = self.eventfd.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(eventfd) = eventfd.as_ref()
+            && eventfd.asynchronous
+            && self.load_u32(CQ_FLAGS) & CQ_EVENTFD_DISABLED == 0
         {
-            counter.signal();
+            for _ in 0..n {
+                eventfd.signal();
+            }
         }
     }
 
@@ -1884,6 +1919,7 @@ impl Ring {
                 metadata: false,
                 kept: None,
                 found: None,
+                direct: flags & IOSQE_ASYNC != 0,
             })),
             OP_FSYNC => {
                 // `io_fsync_prep`.
@@ -2316,7 +2352,7 @@ struct Waits {
     edge: Option<u64>,
 }
 
-fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferred {
+fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &mut Transfer) -> Transferred {
     let (opened, buffer) = match &transfer.found {
         Some((opened, buffer)) => (opened.clone(), buffer.clone()),
         None => match file_of(c, ring, transfer.fd, transfer.fixed) {
@@ -2324,6 +2360,8 @@ fn transfer(c: &mut Context<'_>, ring: &Ring, transfer: &Transfer) -> Transferre
             Err(e) => return (Err(e), 0, None, 0),
         },
     };
+    transfer.direct = transfer.direct && opened.file.flags() & crate::files::O_DIRECT != 0;
+    let transfer = &*transfer;
     let buffer = if transfer.registered {
         buffer.or_else(|| ring.buffer_node(transfer.buf_index))
     } else {
@@ -3156,6 +3194,7 @@ fn complete(c: &mut Context<'_>, file: &Arc<dyn FileHandle>, ring: &Ring, mut ch
             extra: None,
             ltimeout: None,
             next,
+            worker: false,
         };
         ring.complete(notify(done, &head, true));
         return;
@@ -3290,6 +3329,29 @@ fn prep_forces_async(request: &Request) -> bool {
         Work::Net(net) => net.forces_async(),
         _ => false,
     }
+}
+
+/// Whether an io-wq worker surely ran `request`, whose link goes on with
+/// `chain`, to its end on Linux and posted its one completion, `res`: it
+/// goes to one whatever its file, did not wait, posts nothing else, and
+/// succeeded, as a worker leaves some that fail to the thread. With
+/// `IORING_SETUP_DEFER_TASKRUN` the thread posts it.
+fn by_worker(ring: &Ring, request: &Request, chain: &[Request], res: i32) -> bool {
+    let drains = |r: &Request| r.flags & IOSQE_IO_DRAIN != 0;
+    let single = match &request.work {
+        Work::Nop { tw, .. } => !tw,
+        Work::Transfer(transfer) => !transfer.multishot && !transfer.direct,
+        Work::Net(net) => net.moves_once() && request.notif.is_none(),
+        Work::Fsync { .. } | Work::Fs(_) | Work::Splice(_) | Work::CopyRange(_) => true,
+        _ => false,
+    };
+    single
+        && res >= 0
+        && request.polls == 0
+        && ring.flags & SETUP_DEFER_TASKRUN == 0
+        && (request.flags & IOSQE_ASYNC != 0 || prep_forces_async(request))
+        && !drains(request)
+        && !chain.iter().any(drains)
 }
 
 /// `io_prep_async_link`: a request handed to an io-wq worker, and the rest
@@ -3504,6 +3566,7 @@ fn issue_link(
         post: true,
         extra,
         ltimeout: request.ltimeout,
+        worker: by_worker(ring, &request, &chain, res),
         next: Vec::new(),
     };
     if matches!(request.work, Work::Nop { tw: true, .. }) {
@@ -4038,6 +4101,7 @@ fn fail_request(ring: &Ring, mut chain: Vec<Request>, e: Errno) {
         extra: None,
         ltimeout: request.ltimeout,
         next: Vec::new(),
+        worker: false,
     };
     ring.complete(notify(
         finish(done, request.flags, true, chain),
@@ -4057,6 +4121,7 @@ fn fail_rest(ring: &Ring, chain: Vec<Request>, skip: bool) {
             extra: None,
             ltimeout: None,
             next: Vec::new(),
+            worker: false,
         };
         ring.complete(notify(done, &request, false));
     }
@@ -4092,6 +4157,7 @@ fn notify(mut done: Done, request: &Request, more: bool) -> Done {
             extra: None,
             ltimeout: None,
             next: Vec::new(),
+            worker: false,
         },
         held,
         rest: Vec::new(),

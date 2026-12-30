@@ -1471,10 +1471,17 @@ paludarium は、まだ若いプロジェクトです。次のことは、今は
   （パスが dentry キャッシュにない open、ページがメモリにない通常ファイルの read）は、
   実行するときの資格情報で実行します。ここではその試みは待ちません。違いが
   見えるのは、そうした要求のリンクの残りが待ち、その間にスレッドの資格情報が変わるときだけです。
-  `IORING_REGISTER_EVENTFD_ASYNC` で
-  登録した eventfd は完了を数えません。ここでは io-wq のワーカーで動く要求がないからです。Linux は
-  多くの `IORING_OP_FSYNC` や、すべての `IORING_OP_COPY_FILE_RANGE` の完了のように、ワーカーで
-  動いた要求の完了を数えます。同じ理由で、Linux ならワーカーに渡す要求（`IORING_OP_SPLICE`、
+  `IORING_REGISTER_EVENTFD_ASYNC` で登録した eventfd は、Linux で io-wq のワーカーが書く完了の
+  一部だけを数えます。何もしない要求、読み込み、書き込み、送信、受信、シャットダウン、splice、コピー、
+  そのほかのファイルの要求のうち、`IOSQE_ASYNC` が付くか Linux がいつもワーカーへ渡し、待たずに成功し、
+  キューに空きがあったものです。失敗したもの、待ったもの、飛ばしたもの
+  （`IOSQE_CQE_SKIP_SUCCESS`）、完了を 2 つ以上書くもの、`O_DIRECT` の読み書き、リンクに
+  `IOSQE_IO_DRAIN` があるもの、ドレインのためだけにワーカーへ渡るもの、`IOSQE_ASYNC` なしで
+  ワーカーの要求にリンクで続くもの、`IORING_NOP_TW` の付いた何もしない要求、メッセージ、コマンド、
+  ほかの操作と、`IORING_SETUP_DEFER_TASKRUN` のリングの完了は数えません。Linux はその多くを数えます。
+  複数のワーカーが同時に完了したときは、ここでは 1 つずつ数えますが、Linux はまとめて数えることが
+  あります。
+  ここではワーカーで動く要求がないので、Linux ならワーカーに渡す要求（`IORING_OP_SPLICE`、
   `IORING_OP_COPY_FILE_RANGE`、`IOSQE_ASYNC` の付いた読み込み）は、`FAN_ACCESS_PERM` の答えを、
   投入したスレッドの中で待ちます。そのスレッドが自分で答えるプログラムは、待ったままになります。
   実装中です。

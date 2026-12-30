@@ -12230,11 +12230,93 @@ mod io_uring {
         submit(&mut f, 1);
         assert_eq!(taken(&mut f), 1);
         // With IORING_REGISTER_EVENTFD_ASYNC only a worker's completions
-        // count, and no request runs on one here.
+        // count, and a plain no-op goes to none.
         assert_eq!(f.ret(427, &[r.fd, UNREGISTER_EVENTFD, 0, 0]), 0);
         assert_eq!(f.ret(427, &[r.fd, REGISTER_EVENTFD_ASYNC, arg, 1]), 0);
         submit(&mut f, 1);
         assert_eq!(count(&mut f), errno(Errno::EAGAIN));
+    }
+
+    /// What an eventfd registered with `opcode` counts for `sqes`, submitted at
+    /// once to a ring set up with `setup` whose queue has room for `room`.
+    fn told(opcode: u64, setup: u32, room: u32, sqes: &[[u8; 64]]) -> u64 {
+        told_in(&mut fixture(), opcode, setup, room, sqes)
+    }
+
+    fn told_in(f: &mut Fixture, opcode: u64, setup: u32, room: u32, sqes: &[[u8; 64]]) -> u64 {
+        let r = ring_with(f, setup);
+        for slot in 0..8 - room {
+            push(f, &r, slot & 3, &nop(1, 0, 0, 0, 0));
+            assert_eq!(f.ret(426, &[r.fd, 1, 1, GETEVENTS, 0, 0]), 1);
+        }
+        let (arg, value) = (DATA + 0x300, DATA + 0x310);
+        let efd = f.ret(290, &[0, 0x800]);
+        f.mem
+            .write(GuestAddr(arg), &(efd as u32).to_le_bytes())
+            .unwrap();
+        assert_eq!(f.ret(427, &[r.fd, opcode, arg, 1]), 0);
+        for (slot, sqe) in (8 - room..).zip(sqes) {
+            push(f, &r, slot & 3, sqe);
+        }
+        let n = sqes.len() as u64;
+        assert_eq!(f.ret(426, &[r.fd, n, 0, GETEVENTS, 0, 0]), n);
+        match f.ret(0, &[efd, value, 8]) {
+            8 => u64::from_le_bytes(bytes(f, value, 8).try_into().unwrap()),
+            _ => 0,
+        }
+    }
+
+    /// `IORING_REGISTER_EVENTFD_ASYNC` counts the completions a worker surely
+    /// posts on Linux, as the guest `uring_worker` shows for one at a time,
+    /// and not those left out (`docs/guide/limitations.md`), such as a
+    /// drain's; `IORING_REGISTER_EVENTFD` counts a batch once, whoever runs
+    /// it.
+    #[test]
+    fn an_async_eventfd_counts_what_a_worker_surely_completes() {
+        const DRAIN: u8 = 1 << 1;
+        const LINK: u8 = 1 << 2;
+        const ASYNC: u8 = 1 << 4;
+        let row = |flags: &[u8]| -> Vec<[u8; 64]> {
+            let one = |&flags: &u8| {
+                let mut e = nop(1, 0, 0, 0, 0);
+                e[1] = flags;
+                e
+            };
+            flags.iter().map(one).collect()
+        };
+        for (flags, count, batches) in [
+            (&[0][..], 0, 1),
+            (&[ASYNC], 1, 1),
+            (&[ASYNC, ASYNC, ASYNC], 3, 1),
+            (&[0, ASYNC], 1, 1),
+            (&[LINK, ASYNC], 1, 2),
+            (&[DRAIN | ASYNC], 0, 1),
+            (&[ASYNC | LINK, DRAIN], 0, 2),
+        ] {
+            assert_eq!(told(7, 0, 8, &row(flags)), count, "{flags:?}");
+            assert_eq!(told(4, 0, 8, &row(flags)), batches, "{flags:?}, ordinary");
+        }
+        // Only those that find room, and none by task work.
+        let three = row(&[ASYNC; 3]);
+        assert_eq!(told(7, 0, 0, &three), 0);
+        assert_eq!(told(7, 0, 2, &three), 2);
+        assert_eq!(told(7, 1 << 12 | 1 << 13, 8, &three), 0);
+        // A write to a pipe, but not one with O_DIRECT.
+        for (flags, count) in [(0, 1), (0o40000, 0)] {
+            let mut f = fixture();
+            assert_eq!(f.ret(293, &[DATA + 0x320, flags]), 0);
+            let end = u32::from_le_bytes(bytes(&f, DATA + 0x324, 4).try_into().unwrap());
+            let mut writes = rw(23, u64::from(end), 0, DATA + 0x400, 8);
+            writes[1] = ASYNC;
+            assert_eq!(told_in(&mut f, 7, 0, 8, &[writes]), count, "{flags:o}");
+        }
+        // One that fails, and an operation left out.
+        let mut fails = rw(22, 99, 0, DATA + 0x400, 8);
+        fails[1] = ASYNC;
+        assert_eq!(told(7, 0, 8, &[fails]), 0);
+        let mut stops = rw(14, u64::from(u32::MAX), 0, 5, 0);
+        stops[1] = ASYNC;
+        assert_eq!(told(7, 0, 8, &[stops]), 0);
     }
 
     #[test]

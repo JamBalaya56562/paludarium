@@ -85,6 +85,7 @@ impl Waiting {
                 extra: None,
                 ltimeout: request.ltimeout,
                 next: Vec::new(),
+                worker: false,
             },
             held,
             rest: chain,

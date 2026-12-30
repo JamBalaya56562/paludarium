@@ -3518,6 +3518,8 @@ kernel.
   sets `IORING_CQ_EVENTFD_DISABLED` in the ring's `cq_flags`. With
   `IORING_SETUP_DEFER_TASKRUN` it also counts one as task work starts the
   ring's list ([limitations](./limitations) say when).
+  `_EVENTFD_ASYNC` counts one for each completion that an io-wq worker
+  surely posts on Linux, for the requests [limitations](./limitations) name.
   `IORING_UNREGISTER_EVENTFD` takes no argument (`EINVAL`) and gives
   `ENXIO` when none is registered.
 

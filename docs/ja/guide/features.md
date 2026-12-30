@@ -2951,6 +2951,8 @@ io_uring に登録した personality と、ワーカーに渡した要求も資�
   `cq_flags` に `IORING_CQ_EVENTFD_DISABLED` を立てているあいだは数えません。
   `IORING_SETUP_DEFER_TASKRUN` では、タスクワークがリングのリストを始めるときにも 1 を数えます
   （いつ数えるかは[制限](./limitations)にあります）。
+  `_EVENTFD_ASYNC` は、Linux で io-wq のワーカーが確かに書く完了ごとに 1 を数えます。どの要求かは
+  [制限](./limitations)にあります。
   `IORING_UNREGISTER_EVENTFD` は引数を取らず（`EINVAL`）、登録がなければ `ENXIO` です。
 
 - `IORING_OP_READ_MULTISHOT` は、Linux 7.0 の `io_read_mshot` と同じく読みます。用意したバッファー
