@@ -609,11 +609,13 @@ jobs:
           fi
           if ! gh api graphql --input "${RUNNER_TEMP}/commit.json" --jq .data.createCommitOnBranch.commit.oid \
             > "${RUNNER_TEMP}/commit.oid" 2> "${RUNNER_TEMP}/commit.err"; then
+            cat "${RUNNER_TEMP}/commit.err" >&2
             if current=$(branch_head) && [ "$current" != "$HEAD_SHA" ]; then
-              echo "Branch moved during the commit; skipping stale patch."
+              # The mutation may have landed before its response was lost.
+              # Do not claim it was skipped or retry against a different head.
+              echo "::warning::Commit result uncertain: branch ref changed to $current after the failed response; the commit may have landed. Not retrying."
               exit 0
             fi
-            cat "${RUNNER_TEMP}/commit.err" >&2
             echo "::error::aletheia-works-bot could not commit to ${HEAD_REPO}:${HEAD_BRANCH}. For a pull request from a fork, enable \"Allow edits by maintainers\"; or run mise run lint:all:fix and push the fixes."
             exit 1
           fi
