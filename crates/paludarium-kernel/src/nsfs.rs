@@ -228,7 +228,16 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         return Err(Errno::EOPNOTSUPP);
     }
     let own = c.group.namespaces(c.tid);
-    let mut all = own.all();
+    // The namespaces and what shows them are of one moment: one that a task
+    // leaves for a new one it owns is not looked at between the two.
+    let (mut all, shown) = {
+        let _still = crate::namespaces::Entered::still();
+        let all = own.all();
+        let shown = shown(&all);
+        (all, shown)
+    };
+    // Which of them it tells of does not change what the errors say.
+    let told = told(all.clone(), shown);
     let user = &c.process.credentials.user.0;
     if owner != 0 {
         let owner = match owner {
@@ -267,6 +276,7 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         .iter()
         .filter(|ns| kinds == 0 || ns.kind.flag() & kinds != 0)
         .filter(|ns| sees_all || mine.iter().any(|own| Arc::ptr_eq(own, ns)))
+        .filter(|ns| told.iter().any(|told| Arc::ptr_eq(told, ns)))
         .take(nr as usize)
         .flat_map(|ns| ns.id().to_le_bytes())
         .collect();
@@ -275,6 +285,41 @@ fn list(c: &mut Context<'_>, req: u64, ids: u64, nr: u64, flags: u64) -> Result<
         return Err(Errno::EFAULT);
     }
     Ok(out.len() as u64 / 8)
+}
+
+/// Which of `all` something shows, or is not a user namespace; to be asked
+/// while none is entered or left ([`crate::namespaces::Entered::still`]).
+pub(crate) fn shown(all: &[Arc<Namespace>]) -> Vec<bool> {
+    let first = crate::users::first();
+    all.iter()
+        .map(|ns| ns.kind != Kind::User || ns.entered() || Arc::ptr_eq(ns, first))
+        .collect()
+}
+
+/// Those of `all` that `listns` tells of, by which are `shown`: every one
+/// but a user namespace that no task is in, no open file or mount of its
+/// link shows ([`crate::namespaces::Entered`]), and that owns none of the
+/// others it tells of, though something still keeps it.
+pub(crate) fn told(all: Vec<Arc<Namespace>>, mut told: Vec<bool>) -> Vec<Arc<Namespace>> {
+    loop {
+        let owners: Vec<usize> = (0..all.len())
+            .filter(|&i| !told[i])
+            .filter(|&i| {
+                let owned = |j: usize| told[j] && j != i && std::ptr::eq(all[j].owner(), &*all[i]);
+                (0..all.len()).any(owned)
+            })
+            .collect();
+        if owners.is_empty() {
+            break;
+        }
+        for i in owners {
+            told[i] = true;
+        }
+    }
+    let mut told = told.into_iter();
+    all.into_iter()
+        .filter(|_| told.next() == Some(true))
+        .collect()
 }
 
 /// `NS_MNT_GET_NEXT` and, with `previous`, `NS_MNT_GET_PREV`: opens the
