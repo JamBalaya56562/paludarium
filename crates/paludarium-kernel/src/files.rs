@@ -3937,22 +3937,22 @@ fn dev_followed(p: &Route, follow: bool) -> Route {
 }
 /// `truncate`'s checks ([`crate::permissions::truncate`]) of the generated
 /// file at `p`, of `stat`; a file of `/proc/sys` asks its own permission
-/// instead of its mode's, which refuses root one without a write bit.
+/// instead of its mode's, which refuses root one without a write bit, an
+/// `opened` one as it was opened.
 fn truncate_permission(
     c: &Context<'_>,
     p: &Route,
-    follow: bool,
+    opened: Option<&Descriptor>,
     stat: &FileStat,
+    writable: impl FnOnce() -> Result<(), Errno>,
 ) -> Result<(), Errno> {
     let creds = &c.process.credentials;
-    let writable = || crate::permissions::want_write(c.files, p, follow);
-    match crate::sysctl::entry(c, p) {
-        Some(entry) if stat.mode & 0o170000 == 0o100000 => {
-            writable()?;
-            crate::sysctl::permission(c, entry, creds, 2)
-        }
-        _ => crate::permissions::truncate(creds, stat, writable),
+    let setting = opened.is_some() || crate::sysctl::entry(c, p).is_some();
+    if setting && stat.mode & 0o170000 == 0o100000 {
+        writable()?;
+        return kernels_permission(c, p, opened, stat, crate::permissions::MAY_WRITE);
     }
+    crate::permissions::truncate(creds, stat, writable)
 }
 /// What `truncate` of the generated file at `p` to `len` gives, once
 /// `changed` says it may: any size its file system could hold is taken and
@@ -3961,11 +3961,15 @@ fn truncate_permission(
 fn truncate_generated(
     c: &mut Context<'_>,
     p: &Route,
+    opened: Option<&Descriptor>,
     len: u64,
     changed: Result<u64, Errno>,
 ) -> Result<u64, Errno> {
     changed?;
-    let size = path_stat(c, p, true)?.size;
+    let size = match opened {
+        Some(d) => d.file.stat()?.size,
+        None => path_stat(c, p, true)?.size,
+    };
     size_within_limit(c, size, len)?;
     if len > size && len > PROC_MOST_BYTES {
         return Err(Errno(27)); // EFBIG
@@ -4014,7 +4018,7 @@ enum Change {
 /// system's `setattr`. Procfs refuses a new mode of a process's file
 /// (`proc_setattr`) and a new mode or owner of a sysctl's
 /// (`proc_sys_setattr`) with `EPERM`. A slave in `/dev/pts` keeps a new
-/// mode and owner; a size and the times and owner a process's file takes again
+/// mode, owner and modification time; a size and the times and owner a process's file takes again
 /// at its next lookup (`pid_revalidate`) leave nothing to keep. `/proc`
 /// itself, its links, its system-wide files and those in `/proc/net` keep
 /// what is changed ([`crate::proc_nodes`]). Any other new mode or owner is `EPERM`: no
@@ -4107,7 +4111,7 @@ fn change_generated_file(
                     ..Default::default()
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, Some(mode), None, None)?;
+                crate::pty::set_slave(c, number, Some(mode), None, None, None)?;
             } else if let Some(entry) = node {
                 c.files
                     .dev_nodes
@@ -4131,9 +4135,14 @@ fn change_generated_file(
                     mtime_ns: None,
                 });
             } else if let Some(number) = slave {
-                crate::pty::set_slave(c, number, None, uid, gid)?;
+                crate::pty::set_slave(c, number, None, uid, gid, None)?;
             } else if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, uid, gid, None);
+                if stat.mode & 0o170000 != 0o040000 {
+                    let _ = c.files.dev_nodes.with_xattrs(entry, &mut |map| {
+                        crate::kept_xattrs::remove(map, crate::permissions::CAPS);
+                    });
+                }
             } else if !task && !stays {
                 return Err(Errno::EPERM);
             }
@@ -4142,6 +4151,8 @@ fn change_generated_file(
             kernels_times(c, &target, opened, &stat, touch)?;
             if let Some(entry) = node {
                 c.files.dev_nodes.change(entry, None, None, None, mtime);
+            } else if let Some(number) = slave {
+                crate::pty::set_slave(c, number, None, None, None, mtime)?;
             } else if opened
                 .and_then(|d| crate::sysctl::opened_gone(&*d.file))
                 .map_or(sysctl || !target.starts_with(b"/proc/sys/"), |gone| !gone)
@@ -4153,7 +4164,7 @@ fn change_generated_file(
                 });
             }
         }
-        Change::Size => truncate_permission(c, p, follow, &stat)?,
+        Change::Size => truncate_permission(c, p, opened, &stat, want_write)?,
     }
     Ok(0)
 }
@@ -6153,9 +6164,15 @@ fn chown_file(c: &Context<'_>, d: &Descriptor, uid: u64, gid: u64) -> Result<u64
     // `chown_common`'s ATTR_KILL_PRIV: a file that is not a directory loses
     // its file capabilities (`cap_inode_killpriv`).
     if stat.mode & 0o170000 != 0o040000 {
-        let _ = file.with_xattrs(&mut |map| {
-            map.remove(crate::permissions::CAPS);
-        });
+        let mut without = |map: &mut paludarium_host::Xattrs| {
+            crate::kept_xattrs::remove(map, crate::permissions::CAPS);
+        };
+        // An open FIFO's are its node's.
+        let _ = if fifo_named(c, &**file, path, &stat) {
+            c.files.fs().with_xattrs(path, false, &mut without)
+        } else {
+            file.with_xattrs(&mut without)
+        };
     }
     fifo_node_takes_attributes(c, file, path);
     Ok(0)
@@ -6190,7 +6207,7 @@ fn chown_path(
     fifo_ends_take_attributes(c, path, follow);
     if stat.mode & 0o170000 != 0o040000 {
         let _ = c.files.fs().with_xattrs(path, follow, &mut |map| {
-            map.remove(crate::permissions::CAPS);
+            crate::kept_xattrs::remove(map, crate::permissions::CAPS);
         });
     }
     Ok(0)
@@ -6210,8 +6227,12 @@ fn fchmodat2(c: &Context<'_>, a: [u64; 6]) -> Result<u64, Errno> {
                 return changed;
             }
             crate::permissions::want_write_opened(c.files, &d)?;
-            let mode =
-                crate::permissions::chmod(&c.process.credentials, &d.file.stat()?, a[2] as u32)?;
+            let stat = d.file.stat()?;
+            // `chmod_common` finds that a link takes none before who asks.
+            if stat.mode & 0o170000 == 0o120000 {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            let mode = crate::permissions::chmod(&c.process.credentials, &stat, a[2] as u32)?;
             d.file.set_mode(mode)?;
             fifo_node_takes_attributes(c, &d.file, &Route::from_root(&d.path[..]));
             return Ok(0);
@@ -7727,7 +7748,7 @@ pub(crate) fn copy_range(
     crate::io_accounting::copied(*copied.as_ref().unwrap_or(&0));
     let copied = copied?;
     if copied > 0 {
-        crate::permissions::remove_set_ids(&c.process.credentials, &*output.file);
+        crate::permissions::after_write(&c.process.credentials, &*output.file);
     }
     Ok(copied)
 }
@@ -7804,7 +7825,7 @@ fn send(
         let count = count.min(size_room(c, to)?);
         let sent = copy_bytes(&input, from, &output, to, count, &c.process.credentials)?;
         if sent > 0 {
-            crate::permissions::remove_set_ids(&c.process.credentials, &*output);
+            crate::permissions::after_write(&c.process.credentials, &*output);
         }
         output.seek((to + sent) as i64, 0)?;
         sent
@@ -9277,7 +9298,7 @@ fn aio_write(
         } as u64)
     })?;
     if written > 0 {
-        crate::permissions::remove_set_ids(&c.process.credentials, &**file);
+        crate::permissions::after_write(&c.process.credentials, &**file);
     }
     sync_written(file, flags, written)
 }
@@ -9551,7 +9572,7 @@ fn writev(c: &mut Context<'_>, a: [u64; 6], flags: u32) -> Result<u64, Errno> {
             })?;
             file.seek((position + written) as i64, 0)?;
             if written > 0 {
-                crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+                crate::permissions::after_write(&c.process.credentials, &*file);
             }
             return sync_written(&file, flags, written);
         }
@@ -9651,7 +9672,7 @@ fn positioned_vector(
         } as u64)
     })?;
     if written > 0 {
-        crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+        crate::permissions::after_write(&c.process.credentials, &*file);
     }
     sync_written(&file, flags, written)
 }
@@ -11186,7 +11207,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                 Ok(write_at(&file, at, b, Some(&c.process.credentials))? as u64)
             })?;
             if written > 0 {
-                crate::permissions::remove_set_ids(&c.process.credentials, &*file);
+                crate::permissions::after_write(&c.process.credentials, &*file);
             }
             Ok(written)
         }
@@ -11730,6 +11751,17 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                     None => Ok(()),
                 };
                 let generated = |path: &[u8]| Generated::of(path).kernels();
+                // An open setting of `/proc/sys` keeps who may write it, and an
+                // open directory of it is one wherever the caller is by now.
+                if let Some(d) = linked_descriptor(c, &p)?
+                    && crate::sysctl::opened_gone(&*d.file).is_some()
+                {
+                    enter_own(&d);
+                    confined(c)?;
+                    let path = Route::from_root(&d.path[..]);
+                    let changed = change_generated_file(c, &path, false, Some(&d), Change::Size);
+                    return truncate_generated(c, &path, Some(&d), a[1], changed);
+                }
                 let file = match reached(c, &p, true)? {
                     // A link in `/proc/self/fd` leads to the descriptor's
                     // file, which the call opens for writing again, as
@@ -11739,7 +11771,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &path, follow, Change::Size) {
-                            return truncate_generated(c, &path, a[1], changed);
+                            return truncate_generated(c, &path, None, a[1], changed);
                         }
                         let stat = c.files.fs().metadata(&path, follow)?;
                         crate::permissions::truncate(&c.process.credentials, &stat, || {
@@ -11764,7 +11796,7 @@ pub(crate) fn run(c: &mut Context<'_>, n: u64, a: [u64; 6]) -> Result<u64, Errno
                             confined(c)?;
                         }
                         if let Some(changed) = change_generated(c, &p, true, Change::Size) {
-                            return truncate_generated(c, &p, a[1], changed);
+                            return truncate_generated(c, &p, None, a[1], changed);
                         }
                         let writable = || crate::permissions::want_write(c.files, &p, true);
                         match found.file {
@@ -12503,6 +12535,10 @@ fn truncate_to(
         return if len > most_bytes(file) {
             Err(Errno(27))
         } else {
+            // A file of `/sys` keeps attributes, of which this takes one.
+            if crate::sysfs::opened(&**file) {
+                crate::permissions::remove_set_ids(&c.process.credentials, &**file);
+            }
             Ok(0)
         };
     }
@@ -12614,7 +12650,7 @@ fn write_io_with(
     }
     let written = write_with(c, file, bytes, nosignal, dontwait, |b| file.write(b))?;
     if written > 0 {
-        crate::permissions::remove_set_ids(&c.process.credentials, &**file);
+        crate::permissions::after_write(&c.process.credentials, &**file);
     }
     Ok(written)
 }
@@ -13039,7 +13075,8 @@ impl FileHandle for MappedInode {
 }
 /// The descriptor `O_PATH` gives for a file whose own kind knows no such
 /// open, as the files of `/proc` do: only its path, with `file` for what
-/// `fstat` and the descriptor's link show of it.
+/// `fstat` and the descriptor's link show of it, and what a call that needs no
+/// open changes: its mode, owner, times and extended attributes.
 pub(crate) struct PathOnly {
     file: Shown,
     /// The open's, of which [`path_flags`] keeps four.
@@ -13048,8 +13085,14 @@ pub(crate) struct PathOnly {
 /// What a [`PathOnly`] shows.
 enum Shown {
     File(Arc<dyn FileHandle>),
-    /// Of a file that is not opened, as an open of it has an effect.
-    Stat(FileStat),
+    /// The node of a file that is not opened, as an open of it has an effect,
+    /// and its status then, of which what a call changes is asked again.
+    Node(FileStat, Inode),
+}
+/// What keeps the mode, owner and time of a node that is not opened.
+enum Inode {
+    Device(crate::devices::Node),
+    Slave(Arc<crate::pty::SlaveNode>),
 }
 impl PathOnly {
     fn of(file: Arc<dyn FileHandle>, flags: u32) -> Arc<dyn FileHandle> {
@@ -13064,73 +13107,111 @@ impl FileHandle for PathOnly {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         match &self.file {
             Shown::File(file) => file.as_any(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn guest_path_hint(&self) -> Option<Vec<u8>> {
         match &self.file {
             Shown::File(file) => file.guest_path_hint(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn dentry_path(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
             Shown::File(file) => file.dentry_path(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn mount_device(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.mount_device(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn mount_held(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.mount_held(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn mount_superblock(&self) -> Option<usize> {
         match &self.file {
             Shown::File(file) => file.mount_superblock(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn mount_flags(&self) -> Option<u32> {
         match &self.file {
             Shown::File(file) => file.mount_flags(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn mount_statfs(&self) -> Option<(Option<paludarium_host::FsStats>, u64)> {
         match &self.file {
             Shown::File(file) => file.mount_statfs(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn out_of_mount(&self) -> bool {
         match &self.file {
             Shown::File(file) => file.out_of_mount(),
-            Shown::Stat(_) => false,
+            Shown::Node(..) => false,
         }
     }
     fn left_mount(&self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         match &self.file {
             Shown::File(file) => file.left_mount(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn detached_name(&self) -> Option<(Vec<u8>, bool)> {
         match &self.file {
             Shown::File(file) => file.detached_name(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
         }
     }
     fn file_system(&self) -> Option<u64> {
         match &self.file {
             Shown::File(file) => file.file_system(),
-            Shown::Stat(_) => None,
+            Shown::Node(..) => None,
+        }
+    }
+    // Its inode is the file's, which a call that needs no open changes.
+    fn set_mode(&self, mode: u32) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_mode(mode),
+            Shown::Node(_, Inode::Device(node)) => node.set_mode(mode),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(Some(mode), None, None, None);
+                Ok(())
+            }
+        }
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_owner(uid, gid),
+            Shown::Node(_, Inode::Device(node)) => node.set_owner(uid, gid),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(None, uid, gid, None);
+                Ok(())
+            }
+        }
+    }
+    fn set_times(&self, atime: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.set_times(atime, mtime),
+            Shown::Node(_, Inode::Device(node)) => node.set_times(mtime),
+            Shown::Node(_, Inode::Slave(slave)) => {
+                slave.change(None, None, None, mtime);
+                Ok(())
+            }
+        }
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        match &self.file {
+            Shown::File(file) => file.with_xattrs(f),
+            Shown::Node(_, Inode::Device(node)) => node.with_xattrs(f),
+            Shown::Node(_, Inode::Slave(_)) => Err(Errno::EOPNOTSUPP),
         }
     }
     fn read(&self, _: &mut [u8]) -> Result<usize, Errno> {
@@ -13143,10 +13224,19 @@ impl FileHandle for PathOnly {
         Err(Errno::EBADF)
     }
     fn stat(&self) -> Result<FileStat, Errno> {
-        match &self.file {
-            Shown::File(file) => file.stat(),
-            Shown::Stat(stat) => Ok(*stat),
-        }
+        let (opened, now) = match &self.file {
+            Shown::File(file) => return file.stat(),
+            Shown::Node(opened, Inode::Device(node)) => (opened, node.stat()),
+            Shown::Node(opened, Inode::Slave(slave)) => (opened, slave.stat()),
+        };
+        Ok(FileStat {
+            mode: now.mode,
+            uid: now.uid,
+            gid: now.gid,
+            links: now.links,
+            mtime_ns: now.mtime_ns,
+            ..*opened
+        })
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
         Err(Errno::EBADF)
@@ -16282,14 +16372,20 @@ fn open_path(
     // its path does not.
     if flags & O_PATH != 0
         && let Some(
-            crate::devices::Entry::Ptmx { .. }
+            entry @ (crate::devices::Entry::Ptmx { .. }
             | crate::devices::Entry::Slave(Some(_))
             | crate::devices::Entry::Tty
-            | crate::devices::Entry::Userfaultfd,
+            | crate::devices::Entry::Userfaultfd),
         ) = crate::devices::entry(p)
     {
         let (stat, ..) = generated_stat(c, p, true)?.ok_or(Errno::ENOENT)?;
-        let file = Shown::Stat(stat);
+        let node = match entry {
+            crate::devices::Entry::Slave(Some(index)) => {
+                Inode::Slave(crate::pty::SlaveNode::named(c, index)?)
+            }
+            _ => Inode::Device(crate::devices::Node::new(entry, &c.files.dev_nodes)),
+        };
+        let file = Shown::Node(stat, node);
         return Ok((Arc::new(PathOnly { file, flags }), p.to_vec()));
     }
     let file: Arc<dyn FileHandle> = if let Some(entry) = crate::devices::entry(p) {
@@ -16356,10 +16452,14 @@ fn open_path(
                 }
                 let nodes = Arc::clone(&c.files.dev_nodes);
                 let names = c.files.dev_names.clone();
+                let stat = move || match entry {
+                    crate::devices::Entry::Pts => nodes.stat(entry),
+                    _ => dev_stat(&nodes, &names),
+                };
                 Arc::new(
-                    crate::proc::OwnDirectory::opened(flags, dev_stat(&nodes, &names))
-                        .of_devices()
-                        .stat_from(Arc::new(move || dev_stat(&nodes, &names))),
+                    crate::proc::OwnDirectory::opened(flags, stat())
+                        .of_devices(crate::devices::Node::new(entry, &c.files.dev_nodes))
+                        .stat_from(Arc::new(stat)),
                 )
             }
             crate::devices::Entry::Device(_) if flags & O_DIRECTORY != 0 => {

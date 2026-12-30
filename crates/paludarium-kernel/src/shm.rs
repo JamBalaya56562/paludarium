@@ -13,7 +13,6 @@ use crate::ipc::{
     self, CAP_IPC_OWNER, CAP_SYS_ADMIN, IPC_CREAT, IPC_EXCL, IPC_INFO, IPC_PRIVATE, IPC_RMID,
     IPC_SET, IPC_STAT, Perm,
 };
-use crate::namespace_counts::Counted;
 use crate::namespaces::KeptPid;
 use crate::syscalls::{Context, Outcome};
 use paludarium_host::Host;
@@ -77,9 +76,6 @@ struct Table {
     /// The pages of all segments (Linux's `shm_tot`).
     pages: u64,
     limits: Limits,
-    /// Its IPC namespace's place in its maker's count, which a mapping of a
-    /// segment keeps too.
-    counted: Option<Arc<Counted>>,
 }
 
 /// An IPC namespace's `kernel.shmmax`, `shmall` and `shmmni` (Linux's
@@ -206,9 +202,8 @@ pub(crate) struct Attachment {
     table: Weak<Mutex<Table>>,
     /// Whether the segment is of huge pages ([`Segment::huge`]).
     huge: bool,
-    /// The segment's IPC namespace still counts while this is mapped
-    /// (Linux's `shm_file_data` holds it).
-    _counted: Option<Arc<Counted>>,
+    /// The segment's IPC namespace (Linux's `shm_file_data` holds it).
+    _ipc: Arc<crate::namespaces::IpcSpace>,
     /// The keyrings of the credentials that attached it, which this open has,
     /// and of those that made the segment, whose own file it holds too
     /// (`shm_file_data`).
@@ -371,10 +366,6 @@ impl Drop for Attachment {
 }
 
 impl Segments {
-    /// Their IPC namespace counts as `counted`.
-    pub(crate) fn counts_as(&self, counted: &Arc<Counted>) {
-        self.lock().counted = Some(Arc::clone(counted));
-    }
     /// Its limits, which `/proc/sys/kernel` reads and sets
     /// ([`crate::sysctl`]).
     pub(crate) fn with_limits<R>(&self, f: impl FnOnce(&mut Limits) -> R) -> R {
@@ -453,7 +444,7 @@ impl Table {
 
 /// The segments of the calling thread's IPC namespace.
 fn segments(c: &Context<'_>) -> Segments {
-    c.group.namespaces(c.tid).ipc.shm.clone()
+    c.group.namespaces(c.tid).ipc.space.shm.clone()
 }
 
 fn result(value: Result<u64, Errno>) -> Outcome {
@@ -630,9 +621,9 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
     let (attachment, size) = {
         let owner = ipc::capable(c, CAP_IPC_OWNER);
         let keyrings = c.files.opener.keyrings();
-        let shm = segments(c);
+        let ipc = Arc::clone(&c.group.namespaces(c.tid).ipc.space);
+        let shm = &ipc.shm;
         let mut table = shm.lock();
-        let counted = table.counted.clone();
         let segment = table.checked(id)?;
         if !segment
             .perm
@@ -645,7 +636,7 @@ fn shmat(c: &Context<'_>, id: i32, addr: u64, flag: i32) -> Result<u64, Errno> {
             .unwrap_or_else(|| Arc::new(FileSize::new(segment.file_size())));
         let size = file_size.get();
         let attachment = Arc::new(Attachment {
-            _counted: counted,
+            _ipc: Arc::clone(&ipc),
             id: segment.id,
             file_size,
             name: Arc::clone(&segment.name),
@@ -952,18 +943,18 @@ fn shmid_ds(
 /// them and its owners as the opener's user namespace shows them, with the
 /// bytes of its pages in memory and none swapped.
 pub(crate) fn proc_file(c: &Context<'_>, flags: u32) -> crate::seq::SeqFile {
-    let records = ProcRecords {
-        shm: segments(c),
+    let records = || ProcRecords {
+        ipc: std::sync::Arc::clone(&c.group.namespaces(c.tid).ipc.space),
         space: c.pid_space(),
         user: c.process.credentials.user.clone(),
     };
-    crate::seq::SeqFile::open(Box::new(records), flags)
+    ipc::proc_file(records, flags)
 }
 /// What `/proc/sysvipc/shm` shows, as Linux's `ipc_proc_iter` holds it
-/// from the open: the segments of an IPC namespace, and the PID and user
+/// from the open: the IPC namespace of the segments, and the PID and user
 /// namespaces they are shown in.
 struct ProcRecords {
-    shm: Segments,
+    ipc: std::sync::Arc<crate::namespaces::IpcSpace>,
     space: std::sync::Arc<crate::namespaces::Namespace>,
     user: crate::users::UserNs,
 }
@@ -972,7 +963,7 @@ impl crate::seq::Records for ProcRecords {
         const HEADER: &str = "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n";
         let (space, user) = (&self.space, &self.user);
         let (kind, group) = (crate::users::Ids::User, crate::users::Ids::Group);
-        let table = self.shm.lock();
+        let table = self.ipc.shm.lock();
         Ok(ipc::proc_record(&table.segments, HEADER, index, |s| {
             let perm = &s.perm;
             format!(

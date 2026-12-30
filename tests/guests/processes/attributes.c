@@ -2,8 +2,9 @@
    takes by a descriptor, by its path and by its link in /proc/self/fd, and what
    the file shows of them afterwards by each of the three. What
    a file of the machine's own had is put back at once, and the times that a
-   caller without rights may only set to now once its rows end. The rows of values that
-   the emulator does not keep yet are left out (docs/guide/limitations.md). */
+   caller without rights may only set to now once its rows end. What a change of
+   a task's files shows, which the emulator does not keep yet, is left out
+   (docs/guide/limitations.md). */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -17,7 +18,9 @@
 #include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/shm.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -40,18 +43,10 @@ static int do_times(int fd, const char *path, const struct timespec *t, int flag
 enum way { BY_FD, BY_PATH, BY_LINK, WAYS };
 static const char *const ways[] = {"fd", "path", "link"};
 
-/* What is left out of a file's rows: the first three by the place in `names`,
-   and NAMES_BY_FD them by the descriptor alone; what a change shows, the
-   changes by the descriptor, and new times by it. What is left out of the names
-   and of the changes by the descriptor, root alone could do. */
-enum {
-    USER = 1, TRUSTED = 2, SECURITY = 4, NAMES_BY_FD = 8, SHOWS = 16, FD_CHANGES = 32, FD_TIMES = 64,
-    /* The two `user.` names, which only the newest kernels take of a socket, and all others. */
-    NEW_NAMES = 128, ALL_BUT_NEW = 256,
-    /* All by its path, for a caller who is not root. */
-    PATH_BUT_ROOT = 512,
-};
-static int root;
+/* What is left out of a file's rows: what a change shows; the two `user.`
+   names, which only the newest kernels take of a socket, and all others; and
+   all by its path, for a caller who is not root. */
+enum { SHOWS = 1, NEW_NAMES = 2, ALL_BUT_NEW = 4, PATH_BUT_ROOT = 8 };
 
 struct file {
     const char *name;
@@ -95,7 +90,6 @@ static void extended(const struct file *f, enum way way) {
     for (unsigned i = 0; i < COUNT(names); i++) {
         const char *name = names[i];
         if (f->without & (i == 0 || i == 6 ? NEW_NAMES : ALL_BUT_NEW)) continue;
-        if (root && i < 3 && f->without >> i & 1 && (way == BY_FD || !(f->without & NAMES_BY_FD))) continue;
         printf("%s %s %s:", f->name, ways[way], name);
         say("get", get(f, way, name));
         say("drop", drop(f, way, name));
@@ -146,7 +140,6 @@ static void shown(const struct file *f, const char *what) {
 
 static void plain(const struct file *f, enum way way) {
     struct stat was;
-    if (root && way == BY_FD && f->without & FD_CHANGES) return;
     if (stat_of(f, way, &was)) {
         printf("%s %s: stat %d\n", f->name, ways[way], -errno);
         return;
@@ -166,7 +159,6 @@ static void plain(const struct file *f, enum way way) {
     say("back", change_owner(f, way, was.st_uid, was.st_gid));
     say("mode", change_mode(f, way, mode));
     printf("\n");
-    if (way == BY_FD && f->without & FD_TIMES) return;
 
     const struct timespec omit[2] = {{0, UTIME_OMIT}, {0, UTIME_OMIT}}, given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}},
                           one[2] = {{0, UTIME_OMIT}, {SECONDS + 2, 6}}, bad[2] = {{0, SECONDS}, {0, 0}},
@@ -199,29 +191,155 @@ static struct file of(const char *name, int fd) {
     return f;
 }
 
+/* Changes by an empty path, which an O_PATH descriptor takes too. */
+static void by_empty(const struct file *f) {
+    struct stat was;
+    if (fstat(f->fd, &was)) return;
+    const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}}, back[2] = {was.st_atim, was.st_mtim};
+    printf("%s empty path:", f->name);
+    say("mode", told(syscall(452, f->fd, "", (was.st_mode & 07777) | 0111, AT_EMPTY_PATH)));
+    shown(f, "mode");
+    say("back", told(syscall(452, f->fd, "", was.st_mode & 07777, AT_EMPTY_PATH)));
+    say("owner", told(syscall(SYS_fchownat, f->fd, "", 1, 2, AT_EMPTY_PATH)));
+    shown(f, "owner");
+    say("back", told(syscall(SYS_fchownat, f->fd, "", was.st_uid, was.st_gid, AT_EMPTY_PATH)));
+    say("mode", told(syscall(452, f->fd, "", was.st_mode & 07777, AT_EMPTY_PATH)));
+    say("times", do_times(f->fd, "", given, AT_EMPTY_PATH));
+    shown(f, "times");
+    say("back", do_times(f->fd, "", back, AT_EMPTY_PATH));
+    printf("\n");
+}
 static void one_without(struct file f, int without) {
     if (f.fd < 0) return;
     f.without = without;
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", f.fd);
     for (int way = 0; way < WAYS; way++) {
-        if (way == BY_PATH && (!*f.path || (!root && without & PATH_BUT_ROOT))) continue;
+        if (way == BY_PATH && (!*f.path || (geteuid() && without & PATH_BUT_ROOT))) continue;
         plain(&f, way);
         extended(&f, way);
     }
+    if (fcntl(f.fd, F_GETFL) & O_PATH) by_empty(&f);
     close(f.fd);
 }
 
 static void one(struct file f) { one_without(f, 0); }
+/* The file of the descriptor `fd` by an O_PATH one, which its link gives. */
+static struct file path_only(const char *name, int fd) {
+    char link[32];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    struct file f = {.name = name, .fd = open(link, O_PATH)};
+    if (f.fd < 0) printf("%s: open %d\n", name, -errno);
+    return f;
+}
+
+/* The file capabilities of the file at `path` after each change of it: a chown, where it is not of the machine's,
+   and writes of `text`. */
+static int gives(int fd) {
+    const unsigned value[5] = {0x02000000, 1};
+    return told(syscall(SYS_fsetxattr, fd, "security.capability", value, sizeof value, 0));
+}
+static int has(const char *path) {
+    unsigned value[6];
+    long r = syscall(SYS_getxattr, path, "security.capability", value, sizeof value);
+    return r < 0 ? -errno : (int)r;
+}
+static void capability(const char *name, const char *path, const char *text) {
+    struct stat had, now;
+    int found = stat(path, &had);
+    int fd = open(path, (text ? O_WRONLY : *name == 'd' ? O_RDONLY : O_RDWR) | O_NONBLOCK);
+    printf("capability of %s: open %d", name, told(fd));
+    if (fd < 0) {
+        printf("\n");
+        return;
+    }
+    if (*path != '/') {
+        struct file f = {.name = name, .fd = fd};
+        snprintf(f.path, sizeof f.path, "%s/%s", base, path);
+        snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
+        for (int way = 0; way < WAYS; way++) {
+            say(ways[way], gives(fd));
+            say("chown", change_owner(&f, way, 0, 0));
+            say("has", has(path));
+        }
+        int only = open(path, O_PATH);
+        say("empty path", gives(fd));
+        say("chown", told(syscall(SYS_fchownat, only, "", 0, 0, AT_EMPTY_PATH)));
+        say("has", has(path));
+        close(only);
+    }
+    if (text) {
+        const struct iovec piece = {(void *)text, 1};
+        say("set", gives(fd));
+        say("write", told(write(fd, text, 1)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("pwrite", told(pwrite(fd, text, 1, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("pwritev", told(syscall(SYS_pwritev, fd, &piece, 1, 0, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("truncate", told(syscall(SYS_truncate, path, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        say("ftruncate", told(syscall(SYS_ftruncate, fd, 0)));
+        say("has", has(path));
+        say("set", gives(fd));
+        int again = open(path, O_WRONLY | O_TRUNC);
+        say("O_TRUNC", told(again));
+        say("has", has(path));
+        close(again);
+    }
+    say("drop", told(syscall(SYS_fremovexattr, fd, "security.capability")));
+    /* A truncation gave a file of the machine's a new time. */
+    if (*path == '/') {
+        const struct timespec times[2] = {had.st_atim, had.st_mtim};
+        say("time back", do_times(fd, NULL, times, 0));
+        say("differs", found || fstat(fd, &now) || now.st_mtim.tv_sec != had.st_mtim.tv_sec ||
+                           now.st_mtim.tv_nsec != had.st_mtim.tv_nsec);
+    }
+    printf("\n");
+    close(fd);
+}
 
 static int files(void) {
+    if (!geteuid()) {
+        capability("file", "file", "1");
+        capability("directory", "dir", NULL);
+        capability("fifo", "fifo", NULL);
+    }
     one(at("file", "file", O_RDWR));
     one(at("directory", "dir", O_RDONLY | O_DIRECTORY));
     one(at("file O_PATH", "file", O_PATH));
     one(at("link itself", "link", O_PATH | O_NOFOLLOW));
-    one_without(at("fifo", "fifo", O_RDWR), TRUSTED | SECURITY | NAMES_BY_FD);
-    one_without(at("fifo to read", "fifo", O_RDONLY), TRUSTED | SECURITY | NAMES_BY_FD);
+    one(at("fifo", "fifo", O_RDWR));
+    one(at("fifo to read", "fifo", O_RDONLY));
     one(at("fifo O_PATH", "fifo", O_PATH));
     return 0;
+}
+/* A slave by an O_PATH descriptor, once its terminal has gone. */
+static void closed_terminal(void) {
+    int master = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC), unlock = 0;
+    if (master < 0 || syscall(SYS_ioctl, master, 0x40045431, &unlock)) return;
+    int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
+    int fd = path_only("closed terminal", slave).fd;
+    do_fchmod(slave, 0620);
+    for (int closed = 0; closed < 2; closed++) {
+        struct stat st = {0};
+        if (closed) {
+            close(master);
+            printf("terminal whose master closed: stat %d", told(fstat(slave, &st)));
+            printf(" mode %o links %d\n", st.st_mode, (int)st.st_nlink);
+            close(slave);
+        }
+        printf("terminal O_PATH, %s:", closed ? "closed" : "open");
+        say("stat", told(fstat(fd, &st)));
+        printf(" mode %o links %d", st.st_mode, (int)st.st_nlink);
+        say("chmod", told(syscall(SYS_fchmodat2, fd, "", closed ? 0640 : 0600, AT_EMPTY_PATH)));
+        say("stat", told(fstat(fd, &st)));
+        printf(" mode %o\n", st.st_mode);
+    }
+    close(fd);
 }
 /* Files that are the caller's own, though the kernel's. */
 static int own(void) {
@@ -230,7 +348,9 @@ static int own(void) {
         int slave = (int)syscall(SYS_ioctl, master, 0x5441, O_RDWR | O_NOCTTY | O_CLOEXEC);
         /* Each machine mounts its devpts with a mode of its own. */
         do_fchmod(slave, 0620);
-        one_without(of("terminal", slave), SHOWS | FD_TIMES);
+        one(path_only("terminal O_PATH", slave));
+        one(of("terminal", slave));
+        closed_terminal();
     }
     one_without(at("task file", "/proc/self/comm", O_RDWR), SHOWS);
     one_without(at("task fd", "/proc/self/fd", O_RDONLY | O_DIRECTORY), SHOWS | PATH_BUT_ROOT);
@@ -249,17 +369,25 @@ static int own(void) {
 }
 /* Files that the whole machine uses: these rows change them, and put them back. */
 static int machine(void) {
-    one_without(at("null", "/dev/null", O_RDWR), TRUSTED | SECURITY);
-    one_without(at("null O_PATH", "/dev/null", O_PATH), TRUSTED | SECURITY);
-    one_without(at("ptmx", "/dev/ptmx", O_RDWR), TRUSTED | SECURITY);
-    one_without(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY), SHOWS | FD_CHANGES);
-    one_without(at("dev", "/dev", O_RDONLY | O_DIRECTORY), USER | TRUSTED | SECURITY | FD_CHANGES);
+    one(at("null", "/dev/null", O_RDWR));
+    one(at("null O_PATH", "/dev/null", O_PATH));
+    one(at("ptmx", "/dev/ptmx", O_RDWR));
+    one(at("ptmx O_PATH", "/dev/ptmx", O_PATH));
+    one(at("pts", "/dev/pts", O_RDONLY | O_DIRECTORY));
+    one(at("pts O_PATH", "/dev/pts", O_PATH | O_DIRECTORY));
+    one(at("dev", "/dev", O_RDONLY | O_DIRECTORY));
+    one(at("dev O_PATH", "/dev", O_PATH | O_DIRECTORY));
     one(at("proc", "/proc", O_RDONLY | O_DIRECTORY));
     one(at("proc file", "/proc/uptime", O_RDONLY));
     one(at("sysctl", "/proc/sys/kernel/ostype", O_RDONLY));
-    one_without(at("sys", "/sys", O_RDONLY | O_DIRECTORY), TRUSTED | SECURITY);
-    one_without(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY), TRUSTED | SECURITY);
-    one_without(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH), TRUSTED | SECURITY);
+    one(at("sys", "/sys", O_RDONLY | O_DIRECTORY));
+    one(at("sys file", "/sys/devices/system/cpu/online", O_RDONLY));
+    one(at("sys file O_PATH", "/sys/devices/system/cpu/online", O_PATH));
+    /* Both already hold what is written. */
+    if (!geteuid()) {
+        capability("CPU", "/sys/devices/system/cpu/cpu1/online", "1");
+        capability("clock", "/sys/kernel/time/aux_clocks/0/aux_clock_enable", "0");
+    }
     return 0;
 }
 /* The names that only the newest kernels take of a socket, alone. */
@@ -271,6 +399,18 @@ static int sockets_names(void) {
     f.without = ALL_BUT_NEW;
     extended(&f, BY_FD);
     extended(&f, BY_LINK);
+    struct file only = path_only("socket O_PATH", sockets[0]);
+    snprintf(only.link, sizeof only.link, "/proc/self/fd/%d", only.fd);
+    only.without = ALL_BUT_NEW;
+    extended(&only, BY_LINK);
+    /* How many it takes that way. */
+    int taken = 0, answer = 0;
+    for (; taken < 300 && !answer; taken += !answer) {
+        char name[32];
+        snprintf(name, sizeof name, "user.%d", taken);
+        answer = told(syscall(SYS_setxattr, only.link, name, "abc", 3, 0));
+    }
+    printf("socket O_PATH takes %d, then %d\n", taken, answer);
     return 0;
 }
 static int nameless(void) {
@@ -278,12 +418,18 @@ static int nameless(void) {
     if (syscall(SYS_pipe2, pipes, O_CLOEXEC) || syscall(SYS_socketpair, 1, 1, 0, sockets)) return 1;
     one(of("pipe", pipes[0]));
     one_without(of("socket", sockets[0]), NEW_NAMES);
+    one_without(path_only("socket O_PATH", sockets[1]), NEW_NAMES);
     one(of("memfd", (int)syscall(SYS_memfd_create, "attributes", 1)));
     one(of("eventfd", (int)syscall(SYS_eventfd2, 0, O_CLOEXEC)));
     one(of("epoll", (int)syscall(SYS_epoll_create1, O_CLOEXEC)));
     one(of("timerfd", (int)syscall(SYS_timerfd_create, 1, O_CLOEXEC)));
     one(of("inotify", (int)syscall(SYS_inotify_init1, O_CLOEXEC)));
-    one_without(of("pidfd", (int)syscall(SYS_pidfd_open, getpid(), 0)), TRUSTED);
+    int process = (int)syscall(SYS_pidfd_open, getpid(), 0);
+    /* Not one that was never given any, which `attribute-never` asks. */
+    if (!syscall(SYS_fsetxattr, process, "trusted.first", "a", 1, 0))
+        syscall(SYS_fremovexattr, process, "trusted.first");
+    one(path_only("pidfd O_PATH", process));
+    one(of("pidfd", process));
     unsigned long mask = 1ul << 9;
     char ring[120] = {0};
     one(of("signalfd", (int)syscall(SYS_signalfd4, -1, &mask, sizeof mask, O_CLOEXEC)));
@@ -358,6 +504,7 @@ static void whose(const char *what, int fd) {
         say("now", change_times(&f, way, NULL));
         say("get", get(&f, way, "user.t"));
         say("set", set(&f, way, "plain", "abc", 0));
+        if (way == BY_LINK) say("size", told(syscall(SYS_truncate, f.link, 0)));
         printf("\n");
     }
 }
@@ -512,12 +659,13 @@ static int left(void) {
     return of_device("left", 0);
 }
 
-/* Every call on open files of /proc/sys, by the descriptor and by its link, once what they were opened in is
-   another's or gone. Root sets the time of files of its own network namespace alone. From UNMAPPED on, the
-   files are of the namespaces of a user namespace, whose root the caller becomes after the open (UNMAPPED), is
-   at it (OWNER) or was at it (NESTED). */
-enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, UNMAPPED, OWNER, NESTED };
-static const char *const states[] = {"here", "left", "removed", "ended", "spaces", "user", "mapped", "unmapped", "owner", "nested"};
+/* Changes, attributes, access, reads and writes of open files of /proc/sys, by the descriptor and by its link,
+   once what they were opened in is another's or gone. Root sets the time of files of its own network namespace
+   alone. From UNMAPPED on, the files are of the namespaces of a user namespace, whose root the caller becomes
+   after the open (UNMAPPED), is at it (OWNER) or was at it (NESTED, and UNKEPT, whose IPC namespace ends). */
+enum { HERE, LEFT, REMOVED, ENDED, SPACES, USER_SPACE, MAPPED, UNMAPPED, OWNER, NESTED, UNKEPT };
+static const char *const states[] = {"here", "left", "removed", "ended", "spaces",
+                                     "user", "mapped", "unmapped", "owner", "nested", "unkept"};
 /* Whether each is of the network namespace, or else (2) of one that the caller makes from UNMAPPED on. The others
    are the machine's, which even an owner of -1 and -1 gives a new change time: they are not asked for that. */
 static const struct { const char *path; int own; } settings[] = {
@@ -528,8 +676,7 @@ static const struct { const char *path; int own; } settings[] = {
 };
 static void every_call(int state, const char *who, unsigned i, int fd, int written) {
     const struct timespec given[2] = {{SECONDS + 1, 5}, {SECONDS + 2, 6}};
-    /* What the root of a network namespace may do to "net" itself is in docs/guide/limitations.md. */
-    const int times = state < OWNER ? settings[i].own == 1 || strcmp(who, "root") : i > 0;
+    const int times = settings[i].own == 1 || strcmp(who, "root");
     const int machines = settings[i].own != 1 && (settings[i].own != 2 || state < UNMAPPED);
     struct file f = {.name = settings[i].path, .fd = fd};
     snprintf(f.link, sizeof f.link, "/proc/self/fd/%d", fd);
@@ -569,34 +716,42 @@ static int user_space(const char *map) {
     if (unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC | CLONE_NEWUTS)) return 1;
     return map && written_to("/proc/self/uid_map", map);
 }
+/* Waits for the namespace that a setting was opened in, which the kernel ends a little later. */
+static int gone(int fd) {
+    for (int tries = 0; tries < 1000; tries++, usleep(10000))
+        if (syscall(SYS_faccessat2, fd, "", F_OK, AT_EMPTY_PATH)) return 0;
+    dprintf(2, "cut short: a namespace did not end\n");
+    return 1;
+}
 static int held(int state) {
     int fds[COUNT(settings)];
     const char *map = "0 65534 1";
     if (state >= UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1) || user_space(state == UNMAPPED ? NULL : map))) return 10;
     /* A caller without a group there makes no other user namespace. */
-    if (state == NESTED && (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map))) return 11;
+    if (state >= NESTED && (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map))) return 11;
     if ((state < UNMAPPED && unshare(CLONE_NEWNET)) || new_device()) return 1;
     for (unsigned i = 0; i < COUNT(settings); i++) {
         char path[96];
         snprintf(path, sizeof path, "/proc/sys/%s", settings[i].path);
         if ((fds[i] = open(path, O_RDONLY)) < 0) return 2;
     }
-    /* An open setting keeps no namespace: these do, until the end. */
-    int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY);
-    if (written < 0 || kept < 0 || open("/proc/self/ns/ipc", O_RDONLY) < 0) return 3;
+    /* An open setting keeps no namespace: the last two do, until they are closed. */
+    int written = open("/proc/sys/net/ipv4/conf/va/forwarding", O_RDWR), kept = open("/proc/self/ns/net", O_RDONLY),
+        kept_ipc = open("/proc/self/ns/ipc", O_RDONLY);
+    if (written < 0 || kept < 0 || kept_ipc < 0) return 3;
     if (state == ENDED) close(kept);
+    if (state == UNKEPT) close(kept_ipc);
     if ((state == LEFT || state == ENDED) && unshare(CLONE_NEWNET)) return 4;
     if (state == REMOVED && remove_device()) return 5;
     if (state == SPACES && unshare(CLONE_NEWIPC | CLONE_NEWUTS | CLONE_NEWPID | CLONE_NEWNS)) return 6;
-    /* The kernel ends it a little later. */
-    if (state == ENDED)
-        for (int tries = 0; tries < 1000 && !syscall(SYS_faccessat2, fds[1], "", F_OK, AT_EMPTY_PATH); tries++) usleep(10000);
+    if (state == ENDED && gone(fds[1])) return 12;
     if (state < USER_SPACE)
         for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "root", i, fds[i], i == 4 ? written : -1);
     if (state < UNMAPPED && (nobodys() || prctl(PR_SET_DUMPABLE, 1))) return 7;
     if ((state == USER_SPACE || state == MAPPED) && user_space(state == MAPPED ? map : NULL)) return 8;
     if (state == UNMAPPED && written_to("/proc/self/uid_map", map)) return 9;
-    if (state == NESTED && user_space("0 0 1")) return 9;
+    if (state >= NESTED && user_space("0 0 1")) return 9;
+    if (state == UNKEPT && (gone(fds[10]) || gone(fds[13]))) return 13;
     for (unsigned i = 0; i < COUNT(settings); i++) every_call(state, "nobody", i, fds[i], i == 4 ? written : -1);
     return 0;
 }
@@ -610,6 +765,135 @@ static int other_root(void) { return held(MAPPED); }
 static int later_root(void) { return held(UNMAPPED); }
 static int own_root(void) { return held(OWNER); }
 static int left_root(void) { return held(NESTED); }
+static int unkept(void) { return held(UNKEPT); }
+
+/* Whether `listns` gives the IPC namespace of ID `id`. */
+static int space_listed(unsigned long id) {
+    unsigned long request[4] = {32, id - 1, CLONE_NEWIPC, 0}, first = 0;
+    long r = syscall(470, request, &first, 1, 0);
+    return r < 0 && errno != ENOENT ? -errno : r == 1 && first == id;
+}
+/* What is not a task keeps the IPC namespace of open settings, until it lets go: shared memory that is attached, and an
+   open file of /proc/sysvipc, but not one opened with O_PATH. */
+static int attached(void) {
+    static const char *const files[] = {"/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"};
+    static const char *const keepers[] = {"attached", "/proc/sysvipc/shm", "/proc/sysvipc/msg", "/proc/sysvipc/sem"};
+    for (unsigned row = 0; row < 2 * COUNT(keepers) - 1; row++) {
+        const unsigned keeper = row < COUNT(keepers) ? row : row - COUNT(keepers) + 1;
+        const int flags = row < COUNT(keepers) ? O_RDONLY : O_PATH;
+        const char *how = flags ? " O_PATH" : "";
+        int fds[COUNT(files)], table = -1;
+        void *at = NULL;
+        unsigned long id = 0;
+        if (unshare(CLONE_NEWIPC)) return 1;
+        if (!keeper && (at = shmat(shmget(IPC_PRIVATE, 4096, 0600), NULL, 0)) == (void *)-1) return 2;
+        if (keeper && (table = open(keepers[keeper], flags)) < 0) return 3;
+        for (unsigned i = 0; i < COUNT(files); i++)
+            if ((fds[i] = open(files[i], O_RDWR)) < 0) return 4;
+        int own = open("/proc/self/ns/ipc", O_RDONLY);
+        if (syscall(SYS_ioctl, own, 0x8008b70dul, &id)) return 5;
+        close(own);
+        printf("%s%s: listed %d\n", keepers[keeper], how, space_listed(id));
+        if (unshare(CLONE_NEWIPC)) return 6;
+        for (int ended = 0; ended < 2; ended++) {
+            if (ended && (keeper ? close(table) : shmdt(at))) return 7;
+            /* One that ends does so a little later. */
+            if (ended || flags ? gone(fds[0]) || gone(fds[1]) : usleep(300000)) return 7;
+            printf("%s%s%s: listed %d\n", keepers[keeper], how, ended ? " ended" : "", space_listed(id));
+            for (unsigned i = 0; i < COUNT(files); i++) {
+                char bytes[32];
+                printf("%s%s%s %s:", keepers[keeper], how, ended ? " ended" : "", files[i]);
+                say("read", told(pread(fds[i], bytes, sizeof bytes, 0)));
+                say("write", told(write(fds[i], "8192", 4)));
+                say("access", told(syscall(SYS_faccessat2, fds[i], "", W_OK, AT_EMPTY_PATH)));
+                say("times", do_times(fds[i], NULL, NULL, 0));
+                printf("\n");
+            }
+        }
+        for (unsigned i = 0; i < COUNT(files); i++) close(fds[i]);
+    }
+    return 0;
+}
+
+/* Whether an open setting of the namespaces of a user namespace that ended still counts that one. */
+static int counted(void) {
+    static const char *const files[] = {"kernel/shmmax", "fs/mqueue/msg_max", "net/ipv4/ip_forward"};
+    const char *map = "0 65534 1";
+    if (nobodys() || prctl(PR_SET_DUMPABLE, 1) || user_space(map)) return 1;
+    if (written_to("/proc/self/setgroups", "deny") || written_to("/proc/self/gid_map", map)) return 2;
+    if (written_to("/proc/sys/user/max_user_namespaces", "1")) return 3;
+    for (unsigned i = 0; i < COUNT(files); i++) {
+        int ready[2], own[2] = {open("/proc/self/ns/ipc", O_RDONLY), open("/proc/self/ns/net", O_RDONLY)};
+        if (own[0] < 0 || own[1] < 0 || syscall(SYS_pipe2, ready, O_CLOEXEC)) return 4;
+        pid_t child = fork();
+        if (!child) {
+            /* Nothing is left to hold the output if the parent gives up. */
+            prctl(PR_SET_PDEATHSIG, SIGKILL);
+            char made = ENOSPC;
+            /* The kernel ends the last one that was made a little later. */
+            for (int tries = 0; tries < 300 && made == ENOSPC; tries++, usleep(10000))
+                made = (char)(user_space(NULL) ? errno : 0);
+            if (write(ready[1], &made, 1) != 1) _exit(1);
+            for (;;) pause();
+        }
+        char path[96], made = 1;
+        int theirs[2];
+        if (read(ready[0], &made, 1) != 1 || made) {
+            printf("made: %d\n", -made);
+            return 5;
+        }
+        snprintf(path, sizeof path, "/proc/%d/ns/ipc", child);
+        theirs[0] = open(path, O_RDONLY);
+        snprintf(path, sizeof path, "/proc/%d/ns/net", child);
+        theirs[1] = open(path, O_RDONLY);
+        if (setns(theirs[0], CLONE_NEWIPC) || setns(theirs[1], CLONE_NEWNET)) {
+            printf("setns: %d\n", -errno);
+            return 6;
+        }
+        snprintf(path, sizeof path, "/proc/sys/%s", files[i]);
+        int fd = open(path, O_RDONLY);
+        if (fd < 0 || setns(own[0], CLONE_NEWIPC) || setns(own[1], CLONE_NEWNET)) return 7;
+        close(theirs[0]);
+        close(theirs[1]);
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        /* The kernel ends them a little later. */
+        int status = 1;
+        for (int tries = 0; tries < 300 && status; tries++, usleep(10000)) {
+            if (!(child = fork())) _exit(unshare(CLONE_NEWUSER) ? errno : 0);
+            waitpid(child, &status, 0);
+        }
+        printf("another user namespace beside %s: %d\n", files[i], -WEXITSTATUS(status));
+        close(fd);
+        for (int at = 0; at < 2; at++) close(ready[at]), close(own[at]);
+    }
+    return 0;
+}
+
+/* A setting of its own network namespace, asked by a caller whom the mode of any other file lets. */
+static int capable(void) {
+    if (close(open("locked", O_CREAT | O_WRONLY, 0600))) return 4;
+    if (unshare(CLONE_NEWNET) || prctl(PR_SET_KEEPCAPS, 1) || nobodys()) return 1;
+    /* CAP_DAC_OVERRIDE alone; the C library has no header of these. */
+    const struct {
+        unsigned version;
+        int pid;
+    } head = {.version = 0x20080522};
+    const struct {
+        unsigned effective, permitted, inheritable;
+    } data[2] = {{.effective = 1 << 1, .permitted = 1 << 1}};
+    if (syscall(SYS_capset, &head, data)) return 2;
+    int fd = open("/proc/sys/net/ipv4/ip_forward", O_RDONLY);
+    if (fd < 0) return 3;
+    whose("setting with a capability", fd);
+    printf("setting with a capability:");
+    say("open", told(open("/proc/sys/net/ipv4/ip_forward", O_WRONLY)));
+    say("root's file", do_times(AT_FDCWD, "locked", NULL, 0));
+    unlink("locked");
+    say("given", do_times(fd, NULL, (const struct timespec[2]){{SECONDS + 1, 5}, {SECONDS + 2, 6}}, 0));
+    printf("\n");
+    return 0;
+}
 
 /* Which of two faults a call tells of. */
 static void both_wrong(void) {
@@ -652,10 +936,12 @@ int main(int argc, char **argv) {
     int missed = first == 3 && remember();
     if (!first) {
         both_wrong();
-        missed |= apart(directories) | apart(reused) | apart(first_init) | apart(setting) | apart(removed) | apart(left);
+        missed |= apart(directories) | apart(reused) | apart(first_init);
+        missed |= apart(setting) | apart(removed) | apart(left) | apart(capable);
         missed |= apart(here) | apart(moved) | apart(without_device) | apart(without_network);
         missed |= apart(other_spaces) | apart(other_user) | apart(other_root);
         missed |= apart(later_root) | apart(own_root) | apart(left_root);
+        missed |= apart(unkept) | apart(counted) | apart(attached);
     }
     for (unsigned who = 0; who < COUNT(callers); who++)
         for (unsigned part = first; part < end; part++) {
@@ -664,7 +950,6 @@ int main(int argc, char **argv) {
             pid_t child = fork();
             if (!child) {
                 umask(022);
-                root = !who;
                 /* So that the file of its namespace is its own too. */
                 if (unshare(CLONE_NEWUTS)) _exit(8);
                 if (who && (setgid(65534) || setuid(65534))) _exit(9);
@@ -679,7 +964,8 @@ int main(int argc, char **argv) {
             /* A part that asked nothing must not pass for one that did. */
             missed |= status;
         }
-    unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir");
+    /* The last one is there only if `capable` was cut short. */
+    unlink("file"), unlink("link"), unlink("fifo"), rmdir("dir"), unlink("locked");
     chdir("/");
     rmdir(base);
     printf("the end\n");

@@ -184,7 +184,7 @@ still follow 7.0 and are moving to master
   a master kernel. The differential tests compare only a guard and a hole,
   which are `ENOMEM` in both; a unit test covers the page the file has.
 - **Where Linux 7.0 differs in pidfds**: these follow Linux master, and where
-  7.0 differs the unit tests alone check them. `PIDFD_GET_INFO` fills
+  7.0 differs only the unit tests check them, but for the last. `PIDFD_GET_INFO` fills
   master's 88-byte struct, whose `coredump_code` comes before
   `supported_mask` (701f7f4fbabb; 7.0 has `supported_mask` at byte 72 of an
   80-byte one), sets no bit for a field that does not fit the caller's
@@ -195,7 +195,10 @@ still follow 7.0 and are moving to master
   7.0 drops it). fanotify takes `FAN_REPORT_PIDFD` with `FAN_REPORT_TID` and
   gives the thread's pidfd (17171128513b; 7.0 gives `EINVAL`), and gives a
   pidfd of a process reaped before the read (82c6dd20479b; 7.0 gives
-  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`).
+  `FAN_NOPIDFD`, or `-ESRCH` with `FAN_REPORT_FD_ERROR`). An extended
+  attribute that a process does not have is `ENODATA` by its pidfd, where 7.0
+  gives 0 for a process that was never given one; the latest kernel's job
+  compares this one too (`attribute-never`).
 - **Linux 7.0's `/proc` where master differs**: `SEEK_DATA` and `SEEK_HOLE`
   from a negative offset are `ENXIO` in `oom_score_adj` and the files of
   `/proc/sys`, and in a message queue (7a5783cfac71), where 7.0 gives `EINVAL` for the first and
@@ -582,9 +585,6 @@ still follow 7.0 and are moving to master
 - **Changing the generated files, in part**: `/dev`, its devices and its
   links, `/dev/pts` and `/dev/pts/ptmx` keep a new mode, owner and modification time for the whole machine,
   as devtmpfs's inodes do, and a pseudo-terminal's slave keeps its own.
-  A slave's times are not kept (in progress): a time set by its path
-  succeeds and changes nothing, and `futimens` of an open slave is `EPERM`,
-  where Linux 7.4 takes both.
   Only the modification time is kept: their `stat`, like every file's
   here, shows access and change times of 0, where Linux keeps the access
   time given and sets the change time to the time of each change. `/proc`'s
@@ -622,15 +622,12 @@ still follow 7.0 and are moving to master
   all three, a FIFO's read stamps its access time, and a FIFO's write and
   a change of mode or owner its change time. Their modification times
   are Linux's.
-- **What the kernel's own files keep**: these answer as on Linux, but not
-  where Linux keeps a value. `trusted.*` and `security.*` attributes of the
-  nodes of `/dev`, of `/sys` and its files and, by a descriptor, of a FIFO, `user.*` ones
-  of `/dev` itself, and `trusted.*` ones of a pidfd are `EOPNOTSUPP`. A new
-  mode or owner by a descriptor of `/dev` or `/dev/pts`, and new times by
-  one of these or of a terminal, are `EPERM`; by a path, `/dev/pts` shows
-  a new owner and times by the path alone, and a terminal does not show new
-  times. A new owner and new times of a task's files in `/proc` are not all
-  shown either. This is being implemented.
+- **What the kernel's own files keep**: a new owner and new times of a
+  task's files in `/proc` are not all shown. This is being implemented. A
+  terminal's modification time is 0 until it is set, and then stays as it was
+  set, where Linux moves it on as the terminal is written to. An open FIFO
+  whose name is gone, or names another file, takes no `trusted.*` or
+  `security.*` attribute (`EOPNOTSUPP`), which Linux keeps with its inode.
 - **Device nodes and FIFOs on the host**: `mknod` of a character or block
   device is `EPERM`, although the guest runs as root, since paludarium has
   no device for it to stand for. A FIFO in a mounted host directory can be
@@ -2395,12 +2392,10 @@ still follow 7.0 and are moving to master
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
   leads to are not reached by the link itself: reading one finds none, and a
   change is `EOPNOTSUPP`, where Linux takes those of the file (in progress).
-  Four more differences of attributes in `/proc` are in progress. The root of a
-  network namespace may set the time of `/proc/sys/net` itself, where Linux
-  refuses it (`EACCES` for the present time, `EPERM` for another). An extended
+  Three more differences of attributes in `/proc` are in progress. An extended
   attribute by a descriptor of a file of `/proc` asks the mode the file was
   opened with, not one changed since. `fstat` still shows an open file or directory of
-  `/proc/sys/net` whose device or network namespace is gone, where Linux gives
+  `/proc/sys` whose device, network or IPC namespace is gone, where Linux gives
   `ENOENT`. And
   `getxattrat` and its kind with an empty path, from a working directory in a
   `proc` mounted elsewhere than `/proc`, answer as for an ordinary directory.
@@ -2550,8 +2545,7 @@ still follow 7.0 and are moving to master
   given by an `O_PATH` descriptor of a FIFO reach its file and do not show in
   its open ends, and a `chmod` or `chown` by a path gives the open ends both
   the mode and the owner its file has, so an earlier change that only they
-  took is lost. An open FIFO of a host folder always tells of one name. An open
-  end has no extended attributes (`EOPNOTSUPP`). On Linux
+  took is lost. An open FIFO of a host folder always tells of one name. On Linux
   the file and its open ends are one inode. This is being implemented.
   `MNT_EXPIRE`'s mark is cleared by a lookup that ends on the mount and by
   the close of a file on it, but not by a lookup that only passes through
@@ -3483,9 +3477,12 @@ still follow 7.0 and are moving to master
   of one above it has exited (`ENOMEM`), as master does since b64a9f67e082,
   where 7.0 looks at the namespace itself alone. The unit tests alone check
   both. The inode numbers of new namespaces are not Linux's, which
-  reuses freed ones. `listns` lists a namespace as long as anything holds
-  it, where Linux leaves out one that only, for example, the credentials of
-  an open file or a socket still hold (its active reference count).
+  reuses freed ones. `listns` leaves out an IPC namespace that only
+  attached shared memory or an open file of `/proc/sysvipc` still keeps. It
+  lists any other as long as anything holds it, such as the user namespace
+  that owns such an IPC namespace, or one that only the credentials of an
+  open file or a socket hold, where Linux leaves these out too (its active
+  reference count; in progress).
 - **Files of a mounted host directory on hosts other than Linux and macOS**:
   `lseek` with `SEEK_DATA` or `SEEK_HOLE` treats the whole file as data,
   where Linux finds the holes. On Windows `st_blocks` is also the size
@@ -3756,9 +3753,10 @@ still follow 7.0 and are moving to master
   processes) and open files have only the guest's own, which its root can
   raise (`/proc/sys/kernel/threads-max`, `/proc/sys/fs/nr_open`). An embedder
   that runs an untrusted program has to set them, or it could use up the
-  host's memory. The memory limit counts the guest's pages and the
-  bytes waiting in its sockets, not file contents, pipe buffers or the
-  emulator's own memory ([command line](./cli), [Rust](./rust),
+  host's memory. The memory limit counts the guest's pages, the
+  bytes waiting in its sockets and the extended attributes of the kernel's own
+  files (the nodes of `/dev`, `/sys` and pidfds), not file contents, other
+  files' attributes, pipe buffers or the emulator's own memory ([command line](./cli), [Rust](./rust),
   [JavaScript](./javascript#run-options)).
 - Automated Safari tests on CI sometimes fail to start a session: safaridriver
   times out launching Safari, or the launched Safari never becomes ready. The

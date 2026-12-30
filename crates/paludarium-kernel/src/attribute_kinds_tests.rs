@@ -297,6 +297,38 @@ fn an_open_setting_keeps_who_may_write_it() {
         assert_eq!(e.call(280, [fd, path, 0, 0, 0]), -13);
         assert_eq!(e.call(280, [fd, path, OUT, 0, 0]), -1);
     }
+    assert_eq!(e.call(76, [path, 0, 0, 0, 0]), -13);
+}
+
+/// Who may write a setting of `/proc/sys` does not go by capabilities, for a
+/// new time and size as for an open.
+#[test]
+fn a_setting_asks_its_own_rule_whatever_the_capabilities() {
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [0x4000_0000, 0, 0, 0, 0]), 0);
+    let path = "/proc/sys/net/ipv4/ip_forward";
+    let fd = e.on(2, path, [0, 0]);
+    assert!(fd >= 0, "{fd}");
+    // PR_SET_KEEPCAPS, then CAP_DAC_OVERRIDE alone.
+    assert_eq!(e.call(157, [8, 1, 0, 0, 0]), 0);
+    assert_eq!(e.call(105, [NOBODY.into(), 0, 0, 0, 0]), 0);
+    let given: Vec<u8> = [0x2008_0522u32, 0, 2, 2, 0, 0, 0, 0]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    e.m.write(GuestAddr(OUT), &given).unwrap();
+    assert_eq!(e.call(126, [OUT, OUT + 8, 0, 0, 0]), 0);
+    let (name, link) = (e.put(0, path), e.put(1, &format!("/proc/self/fd/{fd}")));
+    let cwd = -100i64 as u64;
+    assert_eq!(e.call(280, [fd as u64, 0, 0, 0, 0]), -13);
+    for path in [name, link] {
+        assert_eq!(e.call(280, [cwd, path, 0, 0, 0]), -13);
+        assert_eq!(e.call(76, [path, 0, 0, 0, 0]), -13);
+        assert_eq!(e.call(2, [path, 1, 0, 0, 0]), -13);
+    }
+    // The mode of any other file lets it.
+    let other = e.put(0, "/proc/uptime");
+    assert_eq!(e.call(280, [cwd, other, 0, 0, 0]), 0);
 }
 
 /// Sends `body` to rtnetlink as a message of the type and flags `kind`.
@@ -373,10 +405,468 @@ fn an_open_setting_of_a_removed_device_is_not_there() {
         assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), -2);
         let link = e.put(0, &format!("/proc/self/fd/{fd}"));
         assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), -2);
+        // `truncate` asks what kind of file it is first.
+        let size = if fd == fds[2] || fd == fds[3] {
+            -21
+        } else {
+            -2
+        };
+        assert_eq!(e.call(76, [link, 0, 0, 0, 0]), size);
         // `faccessat2` with AT_EMPTY_PATH.
         let empty = e.put(0, "");
         assert_eq!(e.call(439, [fd, empty, 4, 0x1000, 0]), -2);
         assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), -1);
+    }
+}
+
+/// `/dev`, `/dev/pts` and a terminal take a mode, an owner and a time by a
+/// descriptor as by their path, and each way shows it.
+#[test]
+fn directories_of_devices_and_terminals_change_by_a_descriptor() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    for (path, flags, inode) in [
+        ("/dev", 0, None),
+        ("/dev/pts", 0, Some(1)),
+        ("/dev/pts/0", 2, Some(3)),
+    ] {
+        let fd = e.on(2, path, [flags, 0]) as u64;
+        // Inode, mode, owner, group and modification time.
+        let status = |e: &mut Env, named: bool| {
+            let answer = if named {
+                e.on(4, path, [OUT, 0])
+            } else {
+                e.call(5, [fd, OUT, 0, 0, 0])
+            };
+            assert_eq!(answer, 0, "{path}");
+            let mut b = [0; 104];
+            e.m.read(GuestAddr(OUT), &mut b).unwrap();
+            let long = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            (
+                long(8),
+                word(24) & 0o7777,
+                word(28),
+                word(32),
+                long(88),
+                long(96),
+            )
+        };
+        let first = status(&mut e, true).0;
+        assert!(inode.is_none_or(|inode| inode == first), "{path}: {first}");
+        for (by_name, seconds) in [(false, 7u64), (true, 9)] {
+            let given: Vec<u8> = [5, 6, seconds, 8u64]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let mode = 0o700 + seconds;
+            let changed = if by_name {
+                let name = e.put(0, path);
+                e.m.write(GuestAddr(OUT), &given).unwrap();
+                [
+                    e.call(90, [name, mode, 0, 0, 0]),
+                    e.call(92, [name, seconds, 2, 0, 0]),
+                    e.call(280, [-100i64 as u64, name, OUT, 0, 0]),
+                ]
+            } else {
+                e.m.write(GuestAddr(OUT), &given).unwrap();
+                [
+                    e.call(91, [fd, mode, 0, 0, 0]),
+                    e.call(93, [fd, seconds, 2, 0, 0]),
+                    e.call(280, [fd, 0, OUT, 0, 0]),
+                ]
+            };
+            assert_eq!(changed, [0; 3], "{path}");
+            for named in [false, true] {
+                assert_eq!(
+                    status(&mut e, named),
+                    (first, mode as u32, seconds as u32, 2, seconds, 8),
+                    "{path}, by its name: {by_name}, shown by it: {named}"
+                );
+            }
+        }
+    }
+}
+
+/// The attributes of the kernel's own files stay with the file, whichever
+/// way it is reached.
+#[test]
+fn the_kernels_own_files_keep_attributes() {
+    let mut e = Env::new();
+    let value = |e: &mut Env, by: [u64; 2], name: &str| {
+        let name = e.put(6, name);
+        e.call(by[0], [by[1], name, OUT, 64, 0])
+    };
+    for (path, spaces) in [
+        ("/dev/null", &["trusted.t", "security.t"][..]),
+        ("/dev/full", &["trusted.t"]),
+        ("/dev/ptmx", &["trusted.t"]),
+        ("/dev", &["user.t", "trusted.t", "security.t"]),
+        ("/sys", &["trusted.t", "security.t"]),
+        ("/sys/devices/system/cpu/online", &["trusted.t"]),
+    ] {
+        let fd = e.on(2, path, [0, 0]) as u64;
+        for name in spaces {
+            let (n, v) = (e.put(6, name), e.put(7, "abc"));
+            assert_eq!(value(&mut e, [193, fd], name), -61, "{path} {name}");
+            assert_eq!(e.call(190, [fd, n, v, 3, 0]), 0, "{path} {name}");
+            let by_path = e.put(0, path);
+            assert_eq!(value(&mut e, [191, by_path], name), 3, "{path} {name}");
+            assert_eq!(value(&mut e, [193, fd], name), 3, "{path} {name}");
+            assert_eq!(e.call(197, [by_path, n, 0, 0, 0]), 0, "{path} {name}");
+            assert_eq!(value(&mut e, [193, fd], name), -61, "{path} {name}");
+        }
+    }
+    // `/sys` gives a `user.*` name as missing, but takes none.
+    let fd = e.on(2, "/sys", [0, 0]) as u64;
+    let (n, v) = (e.put(6, "user.t"), e.put(7, "abc"));
+    assert_eq!(value(&mut e, [193, fd], "user.t"), -61);
+    for flags in [0, 1, 2] {
+        assert_eq!(e.call(190, [fd, n, v, 3, flags]), -95);
+    }
+    assert_eq!(e.call(199, [fd, n, 0, 0, 0]), -95);
+    // A FIFO's open end has those of its node.
+    assert_eq!(e.on(133, "/tmp/m/fifo", [0o010_600, 0]), 0);
+    let fd = e.on(2, "/tmp/m/fifo", [2, 0]) as u64;
+    let (n, v) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    assert_eq!(e.call(190, [fd, n, v, 3, 0]), 0);
+    let by_path = e.put(0, "/tmp/m/fifo");
+    assert_eq!(value(&mut e, [191, by_path], "trusted.t"), 3);
+}
+
+/// Those of a process stay with the process: each of its pidfds shows them, an
+/// `O_PATH` one by its link too, also once it has been reaped, and a pidfd of
+/// another process has none of them.
+#[test]
+fn a_process_keeps_the_attributes_of_its_pidfds() {
+    let mut e = Env::new();
+    let child = e.call(57, [0; 5]) as u64;
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut other = Env { k, t, m };
+    let pidfd = |e: &mut Env, pid: u64| e.call(434, [pid, 0, 0, 0, 0]) as u64;
+    let own = e.call(39, [0; 5]) as u64;
+    let (one, two, mine) = (
+        pidfd(&mut e, child),
+        pidfd(&mut e, child),
+        pidfd(&mut e, own),
+    );
+    let link = e.put(0, &format!("/proc/self/fd/{one}"));
+    let path_only = e.call(2, [link, 0o10_000_000, 0, 0, 0]);
+    assert!(path_only >= 0, "{path_only}");
+    let (name, value) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    let shown = |e: &mut Env, fd: u64| e.call(193, [fd, name, OUT, 64, 0]);
+    // Linux master's answer for a process never given one: 7.0 gives 0.
+    let link = e.put(0, &format!("/proc/self/fd/{path_only}"));
+    assert_eq!(shown(&mut e, one), -61);
+    assert_eq!(e.call(191, [link, name, OUT, 64, 0]), -61);
+    assert_eq!(e.call(190, [one, name, value, 3, 0]), 0);
+    for reaped in [false, true] {
+        if reaped {
+            other.k.finish_thread(&mut other.t, &other.m);
+            other.k.complete_process(crate::ExitStatus::Exited(0));
+            // WNOHANG: a child that has not ended fails here, not waits.
+            assert_eq!(e.call(61, [child, 0, 1, 0, 0]), child as i64);
+        }
+        assert_eq!(shown(&mut e, one), 3, "reaped: {reaped}");
+        assert_eq!(shown(&mut e, two), 3, "reaped: {reaped}");
+        assert_eq!(shown(&mut e, mine), -61, "reaped: {reaped}");
+        let link = e.put(0, &format!("/proc/self/fd/{path_only}"));
+        assert_eq!(e.call(191, [link, name, OUT, 64, 0]), 3, "reaped: {reaped}");
+        assert_eq!(
+            e.call(188, [link, name, value, 3, 0]),
+            0,
+            "reaped: {reaped}"
+        );
+        // The descriptor itself takes no such call.
+        assert_eq!(shown(&mut e, path_only as u64), -9);
+    }
+}
+
+/// `/dev`, `/dev/pts` and a terminal take a mode, an owner and a time by an
+/// `O_PATH` descriptor and an empty path too.
+#[test]
+fn directories_of_devices_change_by_an_empty_path() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    for path in [
+        "/dev",
+        "/dev/pts",
+        "/dev/null",
+        "/dev/ptmx",
+        "/dev/tty",
+        "/dev/pts/0",
+    ] {
+        let fd = e.on(2, path, [0o10_000_000, 0]) as u64;
+        let given: Vec<u8> = [5u64, 6, 7, 8]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        e.m.write(GuestAddr(OUT), &given).unwrap();
+        let empty = e.put(0, "");
+        let changed = [
+            e.call(452, [fd, empty, 0o711, 0x1000, 0]),
+            e.call(260, [fd, empty, 1, 2, 0x1000]),
+            e.call(280, [fd, empty, OUT, 0x1000, 0]),
+        ];
+        assert_eq!(changed, [0; 3], "{path}");
+        for named in [true, false] {
+            let answer = if named {
+                e.on(4, path, [OUT, 0])
+            } else {
+                e.call(5, [fd, OUT, 0, 0, 0])
+            };
+            assert_eq!(answer, 0, "{path}");
+            let mut b = [0; 104];
+            e.m.read(GuestAddr(OUT), &mut b).unwrap();
+            let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+            assert_eq!(
+                [word(24) & 0o7777, word(28), word(32), word(88)],
+                [0o711, 1, 2, 7],
+                "{path}, by its name: {named}"
+            );
+        }
+    }
+}
+
+/// A change of owner takes the file capabilities of an open FIFO, which its
+/// node has. `write` and `pwrite64` of a file of `/sys` leave them, and
+/// a truncation takes them, with the memory they counted for.
+#[test]
+fn file_capabilities_go_with_a_change_of_owner_or_size() {
+    let mut e = Env::new();
+    let meter = std::sync::Arc::new(paludarium_mmu::MemoryMeter::new(1 << 30));
+    e.k.count_sockets(std::sync::Arc::clone(&meter));
+    let all_free = || {
+        let free = meter.take(1 << 30);
+        if free {
+            meter.give(1 << 30);
+        }
+        free
+    };
+    let gives = |e: &mut Env, fd: u64| {
+        let value: Vec<u8> = [0x0200_0000u32, 1, 0, 0, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        e.m.write(GuestAddr(OUT), &value).unwrap();
+        let name = e.put(6, "security.capability");
+        assert_eq!(e.call(190, [fd, name, OUT, 20, 0]), 0);
+    };
+    let has = |e: &mut Env, fd: u64| {
+        let name = e.put(6, "security.capability");
+        e.call(193, [fd, name, OUT, 64, 0])
+    };
+    assert_eq!(e.on(133, "/tmp/m/fifo", [0o010_600, 0]), 0);
+    let fifo = e.on(2, "/tmp/m/fifo", [2, 0]) as u64;
+    gives(&mut e, fifo);
+    assert_eq!(e.call(93, [fifo, 0, 0, 0, 0]), 0);
+    assert_eq!(has(&mut e, fifo), -61);
+    let path = "/sys/kernel/time/aux_clocks/0/aux_clock_enable";
+    let file = e.on(2, path, [1, 0]) as u64;
+    let text = e.put(7, "0");
+    for call in [1, 18] {
+        gives(&mut e, file);
+        assert_eq!(e.call(call, [file, text, 1, 0, 0]), 1);
+        assert_eq!(has(&mut e, file), 20, "call {call}");
+    }
+    for by_name in [true, false] {
+        gives(&mut e, file);
+        let cut = if by_name {
+            e.on(76, path, [0, 0])
+        } else {
+            e.call(77, [file, 0, 0, 0, 0])
+        };
+        assert_eq!(cut, 0);
+        assert_eq!(has(&mut e, file), -61, "by its name: {by_name}");
+    }
+    gives(&mut e, file);
+    // Another attribute keeps the count of the file.
+    let (name, value) = (e.put(6, "trusted.t"), e.put(7, "abc"));
+    assert_eq!(e.call(190, [file, name, value, 3, 0]), 0);
+    assert!(e.on(2, path, [0o1001, 0]) >= 0);
+    assert_eq!(has(&mut e, file), -61);
+    // 128 bytes besides the name and the value.
+    assert!(!all_free());
+    assert!(meter.take((1 << 30) - 140));
+    meter.give((1 << 30) - 140);
+    let name = e.put(6, "trusted.t");
+    assert_eq!(e.call(199, [file, name, 0, 0, 0]), 0);
+    assert!(all_free());
+}
+
+/// The slave of an open `O_PATH` descriptor keeps what was changed after its
+/// terminal has gone, and takes more; its number is free all the same.
+#[test]
+fn a_descriptor_of_a_slave_keeps_its_inode() {
+    let mut e = Env::new();
+    let master = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    e.m.write(GuestAddr(OUT), &0u32.to_le_bytes()).unwrap();
+    assert_eq!(e.call(16, [master, 0x4004_5431, OUT, 0, 0]), 0);
+    let fd = e.on(2, "/dev/pts/0", [0o10_000_000, 0]) as u64;
+    let chmod = |e: &mut Env, mode| {
+        let empty = e.put(0, "");
+        e.call(452, [fd, empty, mode, 0x1000, 0])
+    };
+    let mode = |e: &mut Env| {
+        assert_eq!(e.call(5, [fd, OUT, 0, 0, 0]), 0);
+        let mut b = [0; 12];
+        e.m.read(GuestAddr(OUT + 16), &mut b).unwrap();
+        // No name is left of it.
+        assert_eq!(b[..8], [0; 8]);
+        u32::from_le_bytes(b[8..].try_into().unwrap())
+    };
+    assert_eq!(chmod(&mut e, 0o600), 0);
+    assert_eq!(e.call(3, [master, 0, 0, 0, 0]), 0);
+    assert_eq!(mode(&mut e), 0o020_600);
+    // The next terminal takes the number, and is another.
+    let next = e.on(2, "/dev/ptmx", [2, 0]) as u64;
+    assert_eq!(e.call(16, [next, 0x8004_5430, OUT, 0, 0]), 0);
+    let mut number = [1; 4];
+    e.m.read(GuestAddr(OUT), &mut number).unwrap();
+    assert_eq!(number, [0; 4]);
+    assert_eq!(chmod(&mut e, 0o640), 0);
+    assert_eq!(mode(&mut e), 0o020_640);
+    assert_eq!(e.on(4, "/dev/pts/0", [OUT, 0]), 0);
+    let mut b = [0; 4];
+    e.m.read(GuestAddr(OUT + 24), &mut b).unwrap();
+    assert_eq!(u32::from_le_bytes(b), 0o020_620);
+}
+
+/// A socket has the names and the limits of a socket through the link of an
+/// `O_PATH` descriptor of it too.
+#[test]
+fn a_socket_by_the_link_of_an_o_path_descriptor_is_one() {
+    let mut e = Env::new();
+    let socket = e.call(41, [1, 1, 0, 0, 0]) as u64;
+    let link = e.put(0, &format!("/proc/self/fd/{socket}"));
+    let fd = e.call(2, [link, 0o10_000_000, 0, 0, 0]);
+    assert!(fd >= 0, "{fd}");
+    let link = e.put(0, &format!("/proc/self/fd/{fd}"));
+    let value = e.put(7, "abc");
+    let trusted = e.put(6, "trusted.t");
+    assert_eq!(e.call(188, [link, trusted, value, 3, 0]), -95);
+    for n in 0..129 {
+        let name = e.put(6, &format!("user.{n}"));
+        let set = e.call(188, [link, name, value, 3, 0]);
+        assert_eq!(set, if n < 128 { 0 } else { -28 }, "{n}");
+    }
+}
+
+/// An open file of `/proc/sysvipc` keeps the IPC namespace of an open setting
+/// as attached shared memory does, and `listns` leaves out one that only
+/// either keeps.
+#[test]
+fn an_open_table_keeps_the_namespace_of_an_open_setting() {
+    const NEWIPC: u64 = 0x0800_0000;
+    let mut e = Env::new();
+    let listed = |e: &mut Env| {
+        // `struct ns_id_req`: its size, none before, IPC namespaces.
+        let words = [32u64, 0, NEWIPC, 0];
+        let request: Vec<u8> = words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        e.m.write(GuestAddr(OUT), &request).unwrap();
+        e.call(470, [OUT, OUT + 64, 16, 0, 0])
+    };
+    let before = listed(&mut e);
+    assert!(before >= 1, "{before}");
+    // An `O_PATH` one keeps nothing.
+    for table in ["shm", "msg", "sem"] {
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        let table = format!("/proc/sysvipc/{table}");
+        let table = e.on(2, &table, [0o10_000_000, 0]) as u64;
+        let setting = e.on(2, "/proc/sys/kernel/shmmax", [2, 0]) as u64;
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(17, [setting, OUT, 32, 0, 0]), -2);
+        assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+    }
+    // Attached memory.
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    let id = e.call(29, [0, 4096, 0o600, 0, 0]) as u64;
+    assert!(e.call(30, [id, 0, 0, 0, 0]) > 0);
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    assert_eq!(listed(&mut e), before + 1);
+    for table in ["shm", "msg", "sem"] {
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        assert_eq!(listed(&mut e), before + 1);
+        let table = e.on(2, &format!("/proc/sysvipc/{table}"), [0, 0]) as u64;
+        let setting = e.on(2, "/proc/sys/kernel/shmmax", [2, 0]) as u64;
+        assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+        // The caller's own alone.
+        assert_eq!(listed(&mut e), before + 1);
+        assert!(e.call(17, [setting, OUT, 32, 0, 0]) > 0);
+        assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+        assert_eq!(e.call(17, [setting, OUT, 32, 0, 0]), -2);
+    }
+}
+
+/// An open `*_next_id` setting asks for a capability over the user namespace
+/// that owns its IPC namespace, not over the first one, also once only an open
+/// table keeps that: the write of root in either is taken, and one by a user
+/// without any capability is refused.
+#[test]
+fn a_kept_setting_refuses_who_has_no_capability_over_its_owner() {
+    const NEWUSER: u64 = 0x1000_0000;
+    const NEWIPC: u64 = 0x0800_0000;
+    let mut e = Env::new();
+    let own = e.on(2, "/proc/self/ns/ipc", [0, 0]) as u64;
+    let child = e.call(57, [0; 5]) as u64;
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut other = Env { k, t, m };
+    let first = other.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
+    assert_eq!(other.call(272, [NEWUSER | NEWIPC, 0, 0, 0, 0]), 0);
+    // Capable in its own user namespace alone.
+    let nested = other.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
+    let text = other.put(7, "8192");
+    assert_eq!(other.call(1, [nested, text, 4, 0, 0]), 4);
+    assert_eq!(other.call(1, [first, text, 4, 0, 0]), -1);
+    let pidfd = e.call(434, [child, 0, 0, 0, 0]) as u64;
+    assert_eq!(e.call(308, [pidfd, NEWIPC, 0, 0, 0]), 0);
+    let table = e.on(2, "/proc/sysvipc/msg", [0, 0]) as u64;
+    let setting = e.on(2, "/proc/sys/kernel/shm_next_id", [2, 0]) as u64;
+    assert_eq!(e.call(308, [own, NEWIPC, 0, 0, 0]), 0);
+    other.k.finish_thread(&mut other.t, &other.m);
+    other.k.complete_process(crate::ExitStatus::Exited(0));
+    // WNOHANG.
+    assert_eq!(e.call(61, [child, 0, 1, 0, 0]), child as i64);
+    drop(other);
+    assert_eq!(e.call(3, [pidfd, 0, 0, 0, 0]), 0);
+    let text = e.put(7, "8192");
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), 4);
+    assert_eq!(e.call(117, [1000, 1000, 1000, 0, 0]), 0);
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), -1);
+    assert_eq!(e.call(3, [table, 0, 0, 0, 0]), 0);
+    assert_eq!(e.call(1, [setting, text, 4, 0, 0]), -2);
+}
+
+/// A segment of shared memory that is attached keeps the IPC namespace of an
+/// open setting, which goes once it is detached.
+#[test]
+fn attached_shared_memory_keeps_the_namespace_of_an_open_setting() {
+    const NEWIPC: u64 = 0x0800_0000;
+    let mut e = Env::new();
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    let id = e.call(29, [0, 4096, 0o600, 0, 0]) as u64;
+    let at = e.call(30, [id, 0, 0, 0, 0]);
+    assert!(at > 0, "{at}");
+    let paths = ["/proc/sys/kernel/shmmax", "/proc/sys/fs/mqueue/msg_max"];
+    let fds = paths.map(|path| e.on(2, path, [2, 0]) as u64);
+    assert_eq!(e.call(272, [NEWIPC, 0, 0, 0, 0]), 0);
+    for detached in [false, true] {
+        if detached {
+            assert_eq!(e.call(67, [at as u64, 0, 0, 0, 0]), 0);
+        }
+        for (fd, path) in fds.into_iter().zip(paths) {
+            let read = e.call(17, [fd, OUT, 32, 0, 0]);
+            assert_eq!(read == -2, detached, "{path}: {read}");
+            let text = e.put(7, "8192");
+            let written = e.call(1, [fd, text, 4, 0, 0]);
+            assert_eq!(written, if detached { -2 } else { 4 }, "{path}");
+        }
     }
 }
 
@@ -413,6 +903,11 @@ fn an_open_setting_is_there_from_another_network_namespace() {
             let now = if who == 0 { 0 } else { -13 };
             assert_eq!(e.call(280, [fd, 0, 0, 0, 0]), now);
             assert_eq!(e.call(280, [cwd, link, 0, 0, 0]), now);
+            let size = match fds.iter().position(|&n| n == fd) {
+                Some(0 | 1) => now,
+                _ => -21,
+            };
+            assert_eq!(e.call(76, [link, 0, 0, 0, 0]), size);
             e.m.write(GuestAddr(OUT), &given).unwrap();
             let set = if who == 0 { 0 } else { -1 };
             assert_eq!(e.call(280, [fd, 0, OUT, 0, 0]), set);

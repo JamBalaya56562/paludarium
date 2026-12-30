@@ -347,7 +347,11 @@ kernel.
   hold no extended attributes (`EOPNOTSUPP` to read one). `fchmod`, `fchown` and
   `futimens` on a file of no type, such as an eventfd, an epoll descriptor or a
   pidfd, are `EOPNOTSUPP`; `futimens` to now by a caller who neither owns nor may
-  write it is `EACCES`. A pipe and a socket take all three.
+  write it is `EACCES`. A pipe and a socket take all three. The nodes of `/dev`,
+  and `/sys` with its files, keep `trusted.*` and `security.*` attributes for the
+  whole machine, and `/dev` itself `user.*` ones too. A pidfd keeps `trusted.*`
+  ones for its process: every pidfd of that process shows them, and one that is
+  still open shows them after the process has been reaped.
 
 - File capabilities (`security.capability`) are checked and converted as
   Linux's capability module does. A value written must be a `vfs_cap_data` of
@@ -360,7 +364,8 @@ kernel.
   value when the reader's namespace maps that root to an ID other than 0, a
   revision 2 one when it is root there or above, and `EOVERFLOW` otherwise.
   A write or truncation of the file, and a `chown` of anything but a
-  directory, takes them away, whoever does it. `execve` gives them to the
+  directory, takes them away, whoever does it, but a write to a file of `/sys`
+  leaves them. `execve` gives them to the
   program it runs (see the credentials below).
 
 - `user.*` attributes are for regular files, directories and sockets
@@ -6924,7 +6929,9 @@ kernel.
   `msg_max` and `msg_default` (1 to 65536), `msgsize_max` and
   `msgsize_default` (128 to 16 MiB), regular files of mode 0644 that the
   root of the user namespace owning the IPC namespace owns, and only that
-  root may open to write (`EACCES`). Each file of `/proc/sys` has an inode
+  root may open to write (`EACCES`). An open one keeps neither that
+  namespace nor its user namespace: once the IPC namespace is gone, a read
+  and a write are `ENOENT`. Each file of `/proc/sys` has an inode
   of its own and a size of 0, as Linux's `proc_sys_make_inode` makes it,
   so `copy_file_range` into one copies nothing from another sysctl and is
   `EXDEV` from another filesystem. A read gives the value and a newline
@@ -6967,8 +6974,8 @@ kernel.
 
 - `/proc/sys/kernel` has the System V IPC limits of the opener's IPC
   namespace, as Linux's `ipc/ipc_sysctl.c`, each a new namespace has at
-  Linux's defaults, owned and opened to write as the files of
-  `/proc/sys/fs/mqueue`: `shmmax` and `shmall` (unsigned longs, as
+  Linux's defaults, owned, opened to write and gone with the
+  namespace as the files of `/proc/sys/fs/mqueue`: `shmmax` and `shmall` (unsigned longs, as
   `aio-max-nr`), `shmmni` and `msgmni` (`int`s from 0 to 32768), `msgmax`
   and `msgmnb` (`int`s from 0), and `sem`, its four `int`s `semmsl`,
   `semmns`, `semopm` and `semmni` read with tabs between them. A write to
@@ -7095,7 +7102,7 @@ kernel.
   `clone3` are `ENOSPC` and leave every count as it was. A namespace stops
   counting when the last thing that keeps it goes: a task, a descriptor of its
   `/proc/<pid>/ns` file, a mount of that file, a namespace it owns or is the parent of, for a network namespace a socket, for an IPC namespace a mapping
-  of a shared memory segment, and for a PID or user namespace a task that has
+  of a shared memory segment and an open file of `/proc/sysvipc`, and for a PID or user namespace a task that has
   ended but is not yet waited for. The others go before the task's parent can
   learn that it ended. A mount tree that is attached nowhere, as `fsmount` and
   `open_tree` with `OPEN_TREE_CLONE` make it, counts as a mount namespace too
@@ -7223,8 +7230,10 @@ kernel.
   `ipv4/neigh/<device>` and `ipv6/neigh/<device>`, and ICMP's limits:
   `ipv4/icmp_msgs_burst`, `icmp_msgs_per_sec`, `icmp_ratelimit` and
   `icmp_ratemask`, and `ipv6/icmp/ratelimit` and `ratemask`. They and their
-  directories belong to the root of the user namespace that owns the
-  network namespace; the files are 0644, which root and whoever has
+  directories, but not `/proc/sys/net` itself, belong to the root of the user
+  namespace that owns the network namespace. An open one does not keep that
+  namespace: once it or the device is gone, a read and a write are `ENOENT`. The
+  files are 0644, which root and whoever has
   `CAP_NET_ADMIN` over that namespace may open to write
   (`net_ctl_permissions`, `EACCES`, and `EPERM` at a write that may not).
   Each takes an `int` as `proc_dointvec` does. The first namespace starts
@@ -11277,12 +11286,13 @@ one only with an `--allow-net`.
   `/proc` itself and its links for the proc file system they are in, and the
   files in `/proc/net` for their network namespace, and all count for
   the next open and the next walk through them; a
-  pseudo-terminal's slave in `/dev/pts` takes a new mode and owner from its
-  owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
+  pseudo-terminal's slave in `/dev/pts` takes a new mode, owner and
+  modification time from its owner, and `/dev`, its devices and its links (devtmpfs's), `/dev/pts`
   and `/dev/pts/ptmx` a new mode,
   owner and modification time for the whole machine, which their `stat`,
   the `fstat` of their open files and the next open's permission check see
-  (`fchmod`, `fchown` and `futimens` of an open device change it too);
+  (`fchmod`, `fchown` and `futimens` of an open device, `/dev` or `/dev/pts`
+  change it too);
   a new mode of `/dev` or `/dev/pts` itself is searched on the way to any
   name there and
   checked by an open of it, and an open one shows it at each `fstat`. `truncate` of a regular file there that the caller may write

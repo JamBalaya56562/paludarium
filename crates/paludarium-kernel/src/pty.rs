@@ -409,10 +409,6 @@ struct State {
     /// The slave's `ctrl.pktstatus`: the `TIOCPKT_*` events the master has
     /// not read yet.
     pktstatus: u8,
-    /// The slave's inode: owner, group and mode.
-    uid: u32,
-    gid: u32,
-    mode: u32,
     /// Rising edges of the slave's and the master's input and output.
     edges: [u64; 4],
     /// Who hears of each edge first ([`FileHandle::watch_wakes`]); each
@@ -470,7 +466,7 @@ fn upper(c: u8) -> u8 {
 }
 
 impl State {
-    fn new(uid: u32, gid: u32, mode: u32) -> Self {
+    fn new() -> Self {
         Self {
             termios: Termios::SLAVE,
             window: [0; 4],
@@ -500,9 +496,6 @@ impl State {
             locked_termios: Termios::ZERO,
             packet: false,
             pktstatus: 0,
-            uid,
-            gid,
-            mode,
             edges: [0; 4],
             watchers: Default::default(),
             ldisc_down: false,
@@ -1291,11 +1284,17 @@ impl Devpts {
             hub: Arc::clone(hub),
             processes: Arc::downgrade(processes),
             devpts: Arc::downgrade(self),
-            state: Mutex::new(State::new(
-                options.uid.unwrap_or(uid),
-                options.gid.unwrap_or(gid),
-                options.mode,
-            )),
+            node: Arc::new(SlaveNode {
+                index,
+                attributes: Mutex::new(Attributes {
+                    uid: options.uid.unwrap_or(uid),
+                    gid: options.gid.unwrap_or(gid),
+                    mode: options.mode,
+                    mtime_ns: 0,
+                    named: true,
+                }),
+            }),
+            state: Mutex::new(State::new()),
         });
         terminals.insert(index, Arc::downgrade(&terminal));
         Ok(terminal)
@@ -1348,7 +1347,63 @@ pub(crate) struct Terminal {
     hub: Arc<ReadinessHub>,
     processes: Weak<Processes>,
     devpts: Weak<Devpts>,
+    node: Arc<SlaveNode>,
     state: Mutex<State>,
+}
+/// The inode of a slave. The terminal has it, and so has an `O_PATH`
+/// descriptor of the slave, which does not keep the terminal, nor its number,
+/// and shows and changes this after the terminal is gone too.
+pub(crate) struct SlaveNode {
+    index: u32,
+    attributes: Mutex<Attributes>,
+}
+/// What changes of a slave's `stat`; its time is 0 until one is given.
+struct Attributes {
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    mtime_ns: i128,
+    /// Whether `/dev/pts` names it, which it does while the master is open.
+    named: bool,
+}
+impl SlaveNode {
+    /// That of the slave `/dev/pts/<index>` names.
+    pub(crate) fn named(c: &Context<'_>, index: u32) -> Result<Arc<Self>, Errno> {
+        let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
+        Ok(Arc::clone(&terminal.node))
+    }
+    fn attributes(&self) -> MutexGuard<'_, Attributes> {
+        self.attributes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Changes what its `stat` shows; `None` leaves one as it is.
+    pub(crate) fn change(
+        &self,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime_ns: Option<i128>,
+    ) {
+        let mut now = self.attributes();
+        now.mode = mode.map_or(now.mode, |mode| mode & 0o7777);
+        now.uid = uid.unwrap_or(now.uid);
+        now.gid = gid.unwrap_or(now.gid);
+        now.mtime_ns = mtime_ns.unwrap_or(now.mtime_ns);
+    }
+    pub(crate) fn stat(&self) -> FileStat {
+        let now = self.attributes();
+        FileStat {
+            inode: u64::from(self.index) + 3,
+            mode: 0o020_000 | now.mode,
+            uid: now.uid,
+            gid: now.gid,
+            links: u64::from(now.named),
+            rdev: encode_device(SLAVE_MAJOR, u64::from(self.index)),
+            mtime_ns: now.mtime_ns,
+            ..FileStat::default()
+        }
+    }
 }
 impl Terminal {
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -1506,19 +1561,6 @@ impl Terminal {
             }
         }
     }
-    /// The slave's `stat`.
-    fn slave_stat(&self) -> FileStat {
-        let state = self.lock();
-        FileStat {
-            inode: u64::from(self.index) + 3,
-            mode: 0o020_000 | state.mode,
-            uid: state.uid,
-            gid: state.gid,
-            links: 1,
-            rdev: encode_device(SLAVE_MAJOR, u64::from(self.index)),
-            ..FileStat::default()
-        }
-    }
 }
 
 /// Linux's `huge_encode_dev`, as `stat` gives `st_rdev`.
@@ -1553,27 +1595,21 @@ pub(crate) fn ptmx_stat(devpts: bool) -> FileStat {
 /// The `stat` of `/dev/pts/<index>`, or `ENOENT` when no open master has
 /// that number.
 pub(crate) fn slave_stat(c: &Context<'_>, index: u32) -> Result<FileStat, Errno> {
-    Ok(c.files
-        .devpts
-        .named(index)
-        .ok_or(Errno::ENOENT)?
-        .slave_stat())
+    Ok(SlaveNode::named(c, index)?.stat())
 }
-/// `chmod` or `chown` of `/dev/pts/<index>` by its path: the slave's
-/// permission bits (the low 12 of `mode`), owner and group, as `fchmod` and
-/// `fchown` of its open files set them; `None` leaves one as it is.
+/// `chmod`, `chown` or `utimensat` of `/dev/pts/<index>` by its path: the
+/// slave's permission bits (the low 12 of `mode`), owner, group and
+/// modification time, as `fchmod`, `fchown` and `futimens` of its open files
+/// set them; `None` leaves one as it is.
 pub(crate) fn set_slave(
     c: &Context<'_>,
     index: u32,
     mode: Option<u32>,
     uid: Option<u32>,
     gid: Option<u32>,
+    mtime_ns: Option<i128>,
 ) -> Result<(), Errno> {
-    let terminal = c.files.devpts.named(index).ok_or(Errno::ENOENT)?;
-    let mut state = terminal.lock();
-    state.mode = mode.map_or(state.mode, |mode| mode & 0o7777);
-    state.uid = uid.unwrap_or(state.uid);
-    state.gid = gid.unwrap_or(state.gid);
+    SlaveNode::named(c, index)?.change(mode, uid, gid, mtime_ns);
     Ok(())
 }
 
@@ -1593,6 +1629,7 @@ impl Drop for Master {
     /// the session it controls loses it, its leader told with SIGHUP.
     fn drop(&mut self) {
         self.terminal.lock().master = false;
+        self.terminal.node.attributes().named = false;
         self.terminal.hang_up();
     }
 }
@@ -2824,6 +2861,9 @@ impl FileHandle for Master {
     fn stat(&self) -> Result<FileStat, Errno> {
         Ok(self.node.stat())
     }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.with_xattrs(f)
+    }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         self.node.set_mode(mode)
     }
@@ -2894,22 +2934,30 @@ impl FileHandle for Slave {
         if let Some(node) = &self.node {
             return Ok(node.stat());
         }
-        Ok(self.terminal.slave_stat())
+        Ok(self.terminal.node.stat())
+    }
+    fn with_xattrs(&self, f: &mut dyn FnMut(&mut paludarium_host::Xattrs)) -> Result<(), Errno> {
+        self.node.as_ref().ok_or(Errno::EOPNOTSUPP)?.with_xattrs(f)
     }
     fn set_mode(&self, mode: u32) -> Result<(), Errno> {
         if let Some(node) = &self.node {
             return node.set_mode(mode);
         }
-        self.terminal.lock().mode = mode & 0o7777;
+        self.terminal.node.change(Some(mode), None, None, None);
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), Errno> {
         if let Some(node) = &self.node {
             return node.set_owner(uid, gid);
         }
-        let mut state = self.terminal.lock();
-        state.uid = uid.unwrap_or(state.uid);
-        state.gid = gid.unwrap_or(state.gid);
+        self.terminal.node.change(None, uid, gid, None);
+        Ok(())
+    }
+    fn set_times(&self, _: Option<i128>, mtime: Option<i128>) -> Result<(), Errno> {
+        if let Some(node) = &self.node {
+            return node.set_times(mtime);
+        }
+        self.terminal.node.change(None, None, None, mtime);
         Ok(())
     }
     fn truncate(&self, _: u64) -> Result<(), Errno> {
@@ -2934,7 +2982,7 @@ mod tests {
     use super::*;
 
     fn state() -> State {
-        let mut state = State::new(0, TTY_GROUP, 0o620);
+        let mut state = State::new();
         state.slaves = 1;
         state
     }
@@ -3081,7 +3129,7 @@ mod tests {
 
     #[test]
     fn packet_events() {
-        let mut state = State::new(0, TTY_GROUP, 0o620);
+        let mut state = State::new();
         state.stop();
         assert_eq!(state.pktstatus, 0);
         state.start();
