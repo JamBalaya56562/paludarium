@@ -274,7 +274,7 @@ jobs:
       github.event.workflow_run.head_repository.full_name == github.repository
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write # Report failures on the verified PR even if App auth fails.
       id-token: write
     concurrency:
       group: dependabot-auto-merge-${{ github.event.workflow_run.head_sha }}
@@ -335,7 +335,45 @@ jobs:
           PR_NUMBER: ${{ steps.candidate.outputs.number }}
           HEAD_SHA: ${{ steps.candidate.outputs.sha }}
         run: |
-          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
+          set -euo pipefail
+          for attempt in 1 2 3 4; do
+            if [ "$attempt" -gt 1 ]; then sleep 5; fi
+            if state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,headRefOid); then
+              if [ "$(jq -r .state <<< "$state")" != OPEN ] || [ "$(jq -r .headRefOid <<< "$state")" != "$HEAD_SHA" ]; then
+                echo "PR closed or moved; skipping stale auto-merge request."
+                exit 0
+              fi
+              if gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"; then
+                exit 0
+              fi
+            fi
+          done
+          echo "::error::Could not enable Dependabot auto-merge after four attempts."
+          exit 1
+
+      - name: Report auto-merge failure on the PR
+        if: failure() && steps.candidate.outputs.number != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_NUMBER: ${{ steps.candidate.outputs.number }}
+          HEAD_SHA: ${{ steps.candidate.outputs.sha }}
+        with:
+          script: |
+            const number = Number(process.env.PR_NUMBER);
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
+            if (pr.state !== 'open' || pr.head.sha !== process.env.HEAD_SHA ||
+                pr.user?.login !== 'dependabot[bot]' || pr.user.type !== 'Bot' ||
+                pr.head.repo?.id !== context.payload.repository.id ||
+                pr.base.ref !== 'main' || pr.base.repo?.id !== context.payload.repository.id) return;
+            const url = [context.serverUrl, context.repo.owner, context.repo.repo, 'actions/runs', context.runId].join('/');
+            const body = 'Could not enable Dependabot auto-merge for ' + process.env.HEAD_SHA +
+              '. See [the failed run](' + url + ') and re-run its failed job after the cause is resolved.';
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: number, per_page: 100,
+            });
+            if (!comments.some(c => c.user?.login === 'github-actions[bot]' && c.body === body)) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: number, body });
+            }
 
   apply:
     name: Apply polyglot lint autofix
@@ -550,10 +588,31 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Read the actual ref, not the potentially lagging PR object. Use
+          # the read token so a missing App grant is not mistaken for a
+          # deleted branch. The commit still has the atomic head guard.
+          # shellcheck disable=SC2016
+          branch_head() {
+            GH_TOKEN="$READ_TOKEN" gh api graphql \
+              -f query='query($owner:String!,$name:String!,$ref:String!){repository(owner:$owner,name:$name){ref(qualifiedName:$ref){target{oid}}}}' \
+              -f owner="${HEAD_REPO%/*}" -f name="${HEAD_REPO#*/}" -f ref="refs/heads/$HEAD_BRANCH" \
+              --jq 'if .data.repository == null then error("head repository unavailable") else .data.repository.ref.target.oid // "missing" end'
+          }
+          current=$(branch_head)
+          if [ "$current" != "$HEAD_SHA" ]; then
+            echo "Branch moved or was deleted; skipping stale patch."
+            exit 0
+          fi
           if ! gh api graphql --input "${RUNNER_TEMP}/commit.json" --jq .data.createCommitOnBranch.commit.oid \
             > "${RUNNER_TEMP}/commit.oid" 2> "${RUNNER_TEMP}/commit.err"; then
+            if current=$(branch_head) && [ "$current" != "$HEAD_SHA" ]; then
+              echo "Branch moved during the commit; skipping stale patch."
+              exit 0
+            fi
             cat "${RUNNER_TEMP}/commit.err" >&2
             echo "::error::aletheia-works-bot could not commit to ${HEAD_REPO}:${HEAD_BRANCH}. For a pull request from a fork, enable \"Allow edits by maintainers\"; or run mise run lint:all:fix and push the fixes."
             exit 1
