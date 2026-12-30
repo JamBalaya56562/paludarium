@@ -2626,9 +2626,13 @@ fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
     list.try_reserve(more).map_err(|_| Errno::ENOMEM)
 }
 
-/// [`make_room`] for a list that never holds more than `most`: it grows to
-/// twice its room where that is enough, and never past `most`.
+/// [`make_room`] for a list that never holds more than `most`: where `more`
+/// do not fit yet it grows to twice its room, or to what they need, and never
+/// past `most`.
 fn make_room_within<T>(list: &mut Vec<T>, more: usize, most: usize) -> Result<(), Errno> {
+    if more <= list.capacity() - list.len() {
+        return Ok(());
+    }
     let grown = most.min((2 * list.capacity()).max(list.len() + more));
     let more = room_asked(list, list.capacity(), grown.saturating_sub(list.len()));
     list.try_reserve_exact(more).map_err(|_| Errno::ENOMEM)
@@ -2673,6 +2677,15 @@ impl PollFd {
 const FEW_ENTRIES: usize = 8;
 /// How many more it then makes room for at a time.
 const ENTRIES_AT_ONCE: usize = 512;
+/// What each entry of so many counts for against the memory limit: its place
+/// in the array, twice as the array is moved to grow, and in the two lists of
+/// [`wait_ready`].
+const ENTRY_BYTES: usize = 2 * (size_of::<PollFd>() + size_of::<Watched>());
+
+/// The most that a `poll` keeps and still counts past a full memory limit:
+/// what a connection holds past one, so that the program which waits for its
+/// connections with a `poll` reads them and gives their memory back.
+const COUNTED_PAST: usize = 16 << 10;
 
 /// Waits for the `nfds` entries of the array at `fds`. They are read once, so
 /// what another thread writes there meanwhile changes nothing (`do_sys_poll`).
@@ -2692,13 +2705,27 @@ fn poll_array(
     for (n, entry) in few.iter_mut().enumerate().take(count) {
         *entry = PollFd::read(c, entry_at(n))?;
     }
+    // What so many keep counts until the call returns; a few count nothing.
+    let mut held = crate::socket_memory::HeldBytes::default();
     let entries = if count <= FEW_ENTRIES {
         &few[..count]
     } else {
+        // One that keeps little counts past a full limit, as a connection's
+        // first bytes do, whose reader it may be.
+        let past = count * ENTRY_BYTES <= COUNTED_PAST;
+        held = if past {
+            c.files.readiness.hold_past(count * ENTRY_BYTES)
+        } else {
+            let bytes = FEW_ENTRIES * ENTRY_BYTES;
+            c.files.readiness.hold(bytes).ok_or(Errno::ENOMEM)?
+        };
         make_room_within(&mut many, FEW_ENTRIES, count)?;
         many.extend(few);
         while many.len() < count {
             let more = (count - many.len()).min(ENTRIES_AT_ONCE);
+            if !past && !held.grow(more * ENTRY_BYTES) {
+                return Err(Errno::ENOMEM);
+            }
             make_room_within(&mut many, more, count)?;
             for n in many.len()..many.len() + more {
                 many.push(PollFd::read(c, entry_at(n))?);
@@ -2706,7 +2733,7 @@ fn poll_array(
         }
         &many[..]
     };
-    wait_ready(
+    let result = wait_ready(
         c,
         deadline,
         |c, looked, writes| {
@@ -2734,13 +2761,19 @@ fn poll_array(
             Ok(ready)
         },
         |c, keys| poll_keys(c, entries, keys),
-    )
+    );
+    drop(held);
+    result
 }
 
 /// Fills `keys` with what a `poll` of `entries` waits for ([`wait_ready`]).
 fn poll_keys(c: &Context<'_>, entries: &[PollFd], keys: &mut Vec<Watched>) -> Result<bool, Errno> {
+    // All at once, so that the list has no more room than it needs: that of
+    // the entries it takes, which is what the other list of `wait_ready` has.
+    if keys.capacity() < entries.len() {
+        make_room(keys, entries.iter().filter(|entry| entry.fd >= 0).count())?;
+    }
     for entry in entries.iter().filter(|entry| entry.fd >= 0) {
-        make_room(keys, 1)?;
         keys.push(watched(c, entry.fd, entry.events));
     }
     Ok(keys.iter().any(|w| w.key.is_some()))

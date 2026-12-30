@@ -8,6 +8,11 @@
 //! does not fit does, and Linux's OOM killer. What no running process sent
 //! (a timer's, the kernel's own answers) is dropped, as for a full buffer,
 //! and what the host has for a connection waits there, but for its first 16 KiB.
+//!
+//! What a `poll` of many entries keeps while it waits counts too, where Linux
+//! has only the machine's own memory for it: `ENOMEM`, and the process goes on.
+//! Up to 16 KiB of it count past a full limit, as a connection's first bytes
+//! do, so that their reader still learns of them.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -42,6 +47,14 @@ impl SocketMemory {
             memory: Some(Arc::clone(self)),
             bytes,
         })
+    }
+    /// Counts `bytes` until the guard goes, past the limit if need be.
+    pub(crate) fn hold_past(self: &Arc<Self>, bytes: usize) -> HeldBytes {
+        self.take_past(bytes);
+        HeldBytes {
+            memory: Some(Arc::clone(self)),
+            bytes,
+        }
     }
     /// Has the connections whose bytes wait for memory try again, once no
     /// more counts than the limit and what one of them needs fits, whoever
@@ -128,6 +141,14 @@ impl HeldBytes {
             memory.give(self.bytes - bytes);
             self.bytes = bytes;
         }
+    }
+    /// Counts `bytes` more; whether they fit.
+    pub(crate) fn grow(&mut self, bytes: usize) -> bool {
+        let fits = self.memory.as_ref().is_none_or(|memory| memory.take(bytes));
+        if fits {
+            self.bytes += bytes;
+        }
+        fits
     }
     /// Hands `bytes` of its own to another guard, which counts them from now
     /// on.
