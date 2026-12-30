@@ -3414,3 +3414,89 @@ fn what_is_made_has_the_mode_its_directory_allows() {
     assert_eq!(rows, 432);
     assert!(wrong.is_empty(), "{}: {wrong:#?}", wrong.len());
 }
+/// `statfs` by a descriptor's link is all of the file it holds, as `fstatfs`
+/// is, and `ENOENT` for a descriptor or a process that is not there: in the
+/// kernel's `/proc` and in one of another PID namespace.
+#[test]
+fn a_statfs_by_a_descriptors_link_is_of_its_file_or_none() {
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/at", [0o755, 0]), 0);
+    // CLONE_NEWNS and CLONE_NEWPID.
+    assert_eq!(e.call(272, [0x2002_0000, 0, 0, 0, 0]), 0);
+    e.call(57, [0; 5]);
+    let (mut k, t) = e.k.take_child().unwrap();
+    let m = k.take_spawn_memory().unwrap();
+    let mut e = Env { k, t, m };
+    mounted(&mut e, "/tmp/n");
+    let all = |e: &Env| {
+        let mut all = [0; 120];
+        e.m.read(GuestAddr(OUT), &mut all).unwrap();
+        all
+    };
+    let mut wrong = Vec::new();
+    for holds in [
+        "/tmp/at",
+        "/proc/self",
+        "/tmp/n/self",
+        "/dev",
+        "/dev/mqueue",
+    ] {
+        let held = e.on(OPEN, holds, [0, 0]);
+        assert!(held >= 0, "{holds}");
+        assert_eq!(e.call(138, [held as u64, OUT, 0, 0, 0]), 0, "{holds}");
+        let own = all(&e);
+        for link in [
+            "/dev",
+            "/proc/self",
+            "/proc/thread-self",
+            "/tmp/n/self",
+            "/tmp/n/1",
+        ] {
+            for end in ["", "/"] {
+                // What a slash after the link leads to is looked for in the
+                // kernel's own `/proc` yet (`limitations.md`).
+                if (link, holds, end) == ("/proc/thread-self", "/tmp/n/self", "/") {
+                    continue;
+                }
+                let link = format!("{link}/fd/{held}{end}");
+                let got = e.on(137, &link, [OUT, 0]);
+                if got != 0 || all(&e) != own {
+                    wrong.push(format!("{link} of {holds}: {got}"));
+                }
+            }
+        }
+    }
+    for link in [
+        "/dev/fd/900",
+        "/proc/self/fd/900",
+        "/proc/4000000/fd/0",
+        "/tmp/n/thread-self/fd/900",
+        "/tmp/n/1/fd/900",
+        "/tmp/n/4000000/fd/0",
+        "/tmp/n/4000000/fd/0/",
+        "/tmp/n/1/task/4000000/fd/0",
+    ] {
+        let got = e.on(137, link, [OUT, 0]);
+        if got != -2 {
+            wrong.push(format!("{link}: {got}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+/// `statx` of `/dev/fd/N` itself is of the link, not of the file system that
+/// the descriptor's file is on, whose attributes it would know.
+#[test]
+fn a_descriptors_link_in_dev_is_not_on_its_files_file_system() {
+    const AT: u64 = -100i64 as u64;
+    let mut e = Env::new();
+    assert_eq!(e.on(MKDIR, "/tmp/new", [0o755, 0]), 0);
+    assert_eq!(e.mount("/tmp/new", 0), 0);
+    let held = e.on(OPEN, "/tmp/new", [0, 0]);
+    let mut known = |link: String, flags| {
+        let at = e.put(0, &link);
+        assert_eq!(e.call(332, [AT, at, flags, 0x7ff, OUT]), 0, "{link}");
+        e.m.read_u64(GuestAddr(OUT + 56)).unwrap() & 0x70
+    };
+    assert_eq!(known(format!("/proc/self/fd/{held}"), 0), 0x70);
+    assert_eq!(known(format!("/dev/fd/{held}"), 0x100), 0);
+}
