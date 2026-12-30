@@ -1615,7 +1615,17 @@ impl Processes {
     /// keeps its own parent-death signal and the children it made, as the
     /// task does in Linux, under its new number. The process's exit sends
     /// SIGCHLD from now on, whatever clone asked for.
-    pub(crate) fn exec_renumber(&self, pid: u32, tid: u32) {
+    ///
+    /// It is the thread of `inbox` in `group`, where it takes the number too
+    /// ([`ThreadGroup::end_exec`]). A trace of it goes along and the old
+    /// leader's goes, all in one step, so that a wait and an attach see
+    /// either all of it or none; its old number is free after that.
+    pub(crate) fn exec_renumber(
+        &self,
+        group: &ThreadGroup,
+        (tid, pid): (u32, u32),
+        inbox: &Arc<SignalInbox>,
+    ) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = entries.get_mut(&pid) {
             let own = entry.death_signals.remove(&tid);
@@ -1626,6 +1636,16 @@ impl Processes {
             if child.parent == pid && child.maker == tid {
                 child.maker = pid;
             }
+        }
+        let (gone, ended) = self
+            .traces
+            .exec(tid, pid, || group.end_exec(tid, pid, Arc::clone(inbox)));
+        drop(entries);
+        // The leader's trace and what the threads showed go with no lock held.
+        drop(ended);
+        if gone.is_some() {
+            drop(gone);
+            self.changed.notify();
         }
         // The thread's own ID goes with the leader it replaces, as
         // `exchange_tids` gives it the leader's `struct pid`.
@@ -2182,21 +2202,41 @@ impl Processes {
         drop(entries);
         self.changed.notify();
     }
-    /// `SIGKILL` to process `pid` for `PTRACE_KILL` from `sender` (with
-    /// its real user ID), or from the kernel for `PTRACE_O_EXITKILL`.
-    pub(crate) fn kill_traced(&self, pid: u32, sender: Option<(u32, u32)>) {
+    /// `SIGKILL` to the process of the tracee of trace `id`, for `PTRACE_KILL`
+    /// from `sender` (with its real user ID), or from the kernel for
+    /// `PTRACE_O_EXITKILL`: false if the trace has ended.
+    pub(crate) fn kill_traced(
+        &self,
+        id: crate::ptrace::TraceId,
+        sender: Option<(u32, u32)>,
+    ) -> bool {
         let signal = match sender {
             Some((sender, uid)) => Self::from_process(9, sender, uid),
             None => Self::from_kernel(9),
         };
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pid) = self.traces.process_of(id) else {
+            return false;
+        };
         let _ = self.send(&mut entries, pid, None, signal);
+        true
+    }
+    /// `SIGSTOP` from the kernel to the thread of `inbox` in `group`, just
+    /// attached to, if it is there still, whichever number it has, and never
+    /// to one that took its number ([`Self::exec_renumber`]).
+    pub(crate) fn stop_attached(&self, group: &ThreadGroup, inbox: &Arc<SignalInbox>) {
+        let _entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(tid) = group.number_of(inbox) {
+            let signal = signals::PendingSignal::thread(19, signals::SI_KERNEL);
+            let _ = group.send_thread_signal(tid, signal);
+        }
     }
     /// `SIGKILL` from the kernel to process `pid`, as Linux's
     /// `pidfs_file_release` sends it when a `CLONE_PIDFD_AUTOKILL` pidfd
     /// closes.
     pub(crate) fn kill_from_kernel(&self, pid: u32) {
-        self.kill_traced(pid, None);
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.send(&mut entries, pid, None, Self::from_kernel(9));
     }
     /// `number` from the kernel (`SI_KERNEL`) to thread `tid` of process
     /// `pid`, as Linux's `send_sig` with `SEND_SIG_PRIV` sends it.
@@ -7508,13 +7548,8 @@ impl Kernel {
         if namespaces.time.time_page().is_some() {
             crate::namespaces::join_time(&memory, &namespaces.time);
         }
-        // A thread other than the leader takes the leader's number, and its
-        // own goes, as Linux's `exchange_tids`.
-        if thread.tid != self.process.pid {
-            namespaces.pid.leave(thread.tid);
-        }
-        self.group
-            .end_exec(thread.tid, self.process.pid, Arc::clone(&self.inbox));
+        // The new address space has no aio contexts.
+        self.group.aio().release();
         // The thread is now the leader, which the process entry counts; the
         // one it replaces counts no more.
         if let Some(task) = self.task.take() {
@@ -7543,7 +7578,11 @@ impl Kernel {
             self.group
                 .renumber_shm_creator(thread.tid, self.process.pid);
         }
-        self.processes.exec_renumber(self.process.pid, thread.tid);
+        // A thread other than the leader takes the leader's number, and its
+        // own goes, as Linux's `exchange_tids`: until then it is found by
+        // that, in each PID namespace.
+        self.processes
+            .exec_renumber(&self.group, (thread.tid, self.process.pid), &self.inbox);
         thread.tid = self.process.pid;
         let closed = self.files.take_close_on_exec();
         // `unshare_files`, past the point of no return: a shared table that

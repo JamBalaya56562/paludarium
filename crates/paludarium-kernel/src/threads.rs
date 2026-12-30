@@ -841,7 +841,17 @@ impl ThreadGroup {
         }
         Ok(())
     }
-    pub(crate) fn end_exec(&self, old_tid: u32, pid: u32, inbox: Arc<SignalInbox>) {
+    /// Thread `old_tid`, which runs a new program, takes the process's number,
+    /// and what the group keeps by it goes along, but for what its `execve`
+    /// moved or ended before, such as its semaphore undo list. What the ended
+    /// threads showed, for the caller to let go of with no lock held.
+    #[must_use]
+    pub(crate) fn end_exec(
+        &self,
+        old_tid: u32,
+        pid: u32,
+        inbox: Arc<SignalInbox>,
+    ) -> Vec<PublicThread> {
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         members.remove(&old_tid);
         self.targets.exec(old_tid, pid, inbox.tif());
@@ -916,17 +926,16 @@ impl ThreadGroup {
             tasks.entry(pid).affinity = Some(mask);
         }
         drop(tasks);
-        drop(ended);
-        // And its memory policy; the new address space has none of its own,
-        // no aio contexts and no futex hash.
+        // And its memory policy; the new address space has none of its own
+        // and no futex hash.
         self.numa.exec(old_tid, pid);
-        self.aio.release();
         self.futex_hash.renew();
         self.retired
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&pid);
         self.exec_owner.store(0, Ordering::SeqCst);
+        ended
     }
     /// A new process's group: a copy of the dispositions, or with
     /// `share_actions` (`CLONE_SIGHAND`) the same ones.
@@ -1042,6 +1051,14 @@ impl ThreadGroup {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&tid)
             .cloned()
+    }
+    /// The number the thread of `inbox` has now, unless it has gone.
+    pub(crate) fn number_of(&self, inbox: &Arc<SignalInbox>) -> Option<u32> {
+        let members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut own = members
+            .iter()
+            .filter(|(_, member)| Arc::ptr_eq(member, inbox));
+        own.next().map(|(&tid, _)| tid)
     }
     /// The process is reaped: nothing is pending for it any more.
     pub(crate) fn release_signals(&self) {
@@ -5563,7 +5580,7 @@ mod exec_thread_tests {
         let group = group();
         group.begin_exec(2).unwrap();
         group.members.lock().unwrap().remove(&1);
-        group.end_exec(2, 1, Arc::default());
+        drop(group.end_exec(2, 1, Arc::default()));
         assert!(!group.retired(1));
         assert_eq!(group.active_threads(), 1);
         assert!(group.members.lock().unwrap().contains_key(&1));
@@ -5585,7 +5602,7 @@ mod exec_thread_tests {
         let group = group();
         group.begin_exec(1).unwrap();
         group.members.lock().unwrap().remove(&2);
-        group.end_exec(1, 1, Arc::default());
+        drop(group.end_exec(1, 1, Arc::default()));
         assert_eq!(group.begin_exec(1), Ok(()));
     }
 }
@@ -5681,7 +5698,7 @@ mod fault_count_tests {
         assert_eq!((group.started(1), group.started(2)), (Some(100), Some(200)));
         // Thread 2's `execve` gives it the leader's ID and start, and it
         // keeps its own faults; the process's count keeps the old leader's.
-        group.end_exec(2, 1, Arc::default());
+        drop(group.end_exec(2, 1, Arc::default()));
         assert_eq!((group.started(1), group.started(2)), (Some(100), None));
         assert_eq!((minor(1), minor(2)), (4, 0));
         assert_eq!(group.process_faults().minor, 7);
