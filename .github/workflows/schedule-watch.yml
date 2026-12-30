@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
@@ -34,7 +35,6 @@ jobs:
           set -euo pipefail
           # workflow file, and the most hours a healthy schedule leaves between runs.
           watched='nightly.yml 30
-          bump-pins.yml 194
           release-pr.yml 194
           terraform-state-backup.yml 194'
           # Hours since an ISO 8601 time; the workflows API gives an offset such as +09:00.
@@ -67,6 +67,35 @@ jobs:
               echo "- \`$file\` has not run on schedule since $created: $url" >> "$RUNNER_TEMP/problems"
             fi
           done <<< "$watched"
+          # The shared OIDC entry point has three independent schedules. A
+          # healthy run of one must not hide a missed run of another. The
+          # workflow-run API does not expose the cron text, but its jobs do
+          # identify which scheduled operation actually started.
+          api="repos/$GITHUB_REPOSITORY/actions/workflows/release-pr.yml"
+          runs=$(gh api "$api/runs?event=schedule&per_page=12" --jq "$age"'
+            .workflow_runs[] | [.id, (.created_at | age), .html_url] | @tsv')
+          # New jobs get one interval to run after the migration. This grace
+          # applies only until a job has appeared in the scheduled history.
+          added=$(gh api "repos/$GITHUB_REPOSITORY/commits?path=.github/workflows/release-pr.yml&per_page=1" \
+            --jq "$age"'.[0].commit.committer.date | age')
+          for name in 'Update release PR and enable auto-merge' 'Bump toolchain' 'Bump kernel'; do
+            found=false
+            while IFS=$'\t' read -r id since url; do
+              if [ -z "$id" ]; then continue; fi
+              jobs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+                --jq '.jobs[] | select(.conclusion != "skipped") | .name')
+              if grep -Fxq "$name" <<< "$jobs"; then
+                found=true
+                if [ "$since" -gt 194 ]; then
+                  echo "- \`release-pr.yml\` ($name) has not run on schedule recently: $url" >> "$RUNNER_TEMP/problems"
+                fi
+                break
+              fi
+            done <<< "$runs"
+            if [ "$found" = false ] && [ "$added" -gt 194 ]; then
+              echo "- \`release-pr.yml\` ($name) has never run on schedule." >> "$RUNNER_TEMP/problems"
+            fi
+          done
           cat "$RUNNER_TEMP/problems" >> "$GITHUB_STEP_SUMMARY"
           numbers=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --json number,title,author \
