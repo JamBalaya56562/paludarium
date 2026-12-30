@@ -14,7 +14,7 @@
 use crate::events::{CLOEXEC, IN, NONBLOCK, OUT, ReadinessHub};
 use crate::inet::Network;
 use crate::inet::Target;
-use crate::skb::{SHARED_INFO, truesize};
+use crate::skb::truesize;
 use crate::socket_memory::HeldBytes;
 use crate::sockets::Timeout;
 use crate::syscalls::Context;
@@ -63,8 +63,6 @@ const MESSAGE_MAX: usize = 64 * 1024;
 const KEY_LIFETIME: u64 = 6_000_000_000;
 /// How many routes a lookup follows through gateways at most.
 const ROUTE_DEPTH: usize = 32;
-/// `KMALLOC_MAX_SIZE` on x86-64: the largest head `alloc_skb` makes.
-const KMALLOC_MAX: usize = 4 << 20;
 /// `LL_RESERVED_SPACE` of the loopback: its Ethernet header, aligned.
 const LL_RESERVED: usize = 16;
 const CAP_NET_BIND_SERVICE: u64 = 1 << 10;
@@ -109,14 +107,9 @@ const ESOCKTNOSUPPORT: Errno = Errno(94);
 const EOPNOTSUPP: Errno = Errno(95);
 const EAFNOSUPPORT: Errno = Errno(97);
 const EADDRINUSE: Errno = Errno(98);
-const ENOBUFS: Errno = Errno(105);
 const EHOSTUNREACH: Errno = Errno(113);
-/// `net.core.rmem_default` and `wmem_default`, and their `_max`.
+/// `net.core.rmem_default` and `wmem_default`.
 const BUFFER_DEFAULT: i32 = 212_992;
-const BUFFER_MAX: i32 = 212_992;
-/// What `sock_setsockopt` keeps at least (`SOCK_MIN_RCVBUF`, `_SNDBUF`).
-const MIN_RECEIVE_BUFFER: i32 = 2304;
-const MIN_SEND_BUFFER: i32 = 4608;
 
 /// The MCTP sockets of a network namespace: the binds, in the buckets of
 /// Linux's `binds` hash table, the newest of each first, and the keys of
@@ -658,10 +651,7 @@ impl MctpSocket {
         };
         // `sock_alloc_send_skb`: the header room, the type and the bytes,
         // in a head `kmalloc` can make (`ENOBUFS`).
-        let head = LL_RESERVED + HEADER + 1 + len;
-        if head.next_multiple_of(64) + SHARED_INFO > KMALLOC_MAX {
-            return Err(ENOBUFS);
-        }
+        crate::skb::head_fits(LL_RESERVED + HEADER + 1 + len)?;
         let mut message = Vec::with_capacity(1 + len);
         message.push(kind);
         message.extend(payload()?);
@@ -1043,12 +1033,13 @@ fn set_option(c: &mut Context<'_>, socket: &MctpSocket, a: [u64; 6]) -> Result<u
             socket.lock().receive_timeout = Timeout::from_timeval(word(0), word(8))?;
         }
         (SOL_SOCKET, 7 | 8) => {
-            let value = option_int(c, at, len)?.clamp(0, BUFFER_MAX);
+            let value = option_int(c, at, len)?;
+            let limits = &c.files.readiness.buffers;
             let mut s = socket.lock();
             if name == 7 {
-                s.send_buffer = (value * 2).max(MIN_SEND_BUFFER);
+                s.send_buffer = limits.send(value, false);
             } else {
-                s.receive_buffer = (value * 2).max(MIN_RECEIVE_BUFFER);
+                s.receive_buffer = limits.receive(value, false);
             }
         }
         (SOL_SOCKET, 16 | 34 | 76 | 83 | 86) => {
@@ -1391,7 +1382,7 @@ mod tests {
     fn a_full_receive_buffer_refuses() {
         let network = Arc::new(Network::isolated(crate::users::first()));
         let socket = socket(&network);
-        socket.lock().receive_buffer = MIN_RECEIVE_BUFFER;
+        socket.lock().receive_buffer = 2304;
         let message = || Message {
             bytes: vec![1],
             net: 1,

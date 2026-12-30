@@ -2497,22 +2497,24 @@ pub(crate) fn access_ok_u64(at: u64, len: u64) -> Result<(), Errno> {
         _ => Err(Errno::EFAULT),
     }
 }
-/// What a send on socket `file` does before it looks at its memory, the one
-/// order for every kind: its pending error, whether it is connected and its
-/// sending has not ended, then room, which a blocking send waits for
-/// (`tcp_sendmsg_locked`, `sock_alloc_send_pskb`). A send whose memory is all
-/// there leaves these to the send itself; any other does them first, as the
-/// memory may be `EFAULT`, or take a `userfaultfd`'s time. Nothing for a file
-/// that is no such socket; a UDP socket's come with its route
-/// ([`crate::inet`]'s `datagram_sendable`), a netlink socket's before this.
+/// What a send of `len` bytes on socket `file` does before it looks at its
+/// memory, the one order for every kind: its pending error, whether it is
+/// connected and its sending has not ended, then room, which a blocking send
+/// waits for (`tcp_sendmsg_locked`, `sock_alloc_send_pskb`). A send whose
+/// memory is all there leaves these to the send itself; any other does them
+/// first, as the memory may be `EFAULT`, or take a `userfaultfd`'s time.
+/// Nothing for a file that is no such socket; a UDP socket's come with its
+/// route ([`crate::inet`]'s `datagram_sendable`), a netlink socket's before
+/// this.
 pub(crate) fn before_memory(
     c: &mut Context<'_>,
     file: &Arc<dyn FileHandle>,
+    len: usize,
     nosignal: bool,
     dontwait: bool,
 ) -> Result<(), Errno> {
     let look: &dyn Fn() -> Result<(), Errno> = if let Some(end) = socket_end(file) {
-        &|| end.check_room()
+        &|| end.check_room(len)
     } else if let Some(socket) = crate::inet::of(file).filter(|socket| socket.is_stream()) {
         &|| socket.check_stream_send(true)
     } else {
@@ -2541,7 +2543,7 @@ fn copied_in(
     let ready = |&(base, len): &(u64, usize)| c.mem.readable_now(GuestAddr(base), len);
     if !segments.iter().all(ready) {
         let (nosignal, dontwait) = (flags & MSG_NOSIGNAL != 0, flags & MSG_DONTWAIT != 0);
-        before_memory(c, file, nosignal, dontwait)?;
+        before_memory(c, file, total, nosignal, dontwait)?;
     }
     let mut bytes = Vec::new();
     bytes.try_reserve(total).map_err(|_| Errno::ENOMEM)?;
@@ -3403,11 +3405,6 @@ const SO_BPF_EXTENSIONS: u32 = 48;
 const SO_ATTACH_BPF: u32 = 50;
 /// `net.core.wmem_default` and `rmem_default`, a socket's buffers at first.
 const DEFAULT_BUFFER: i32 = 212_992;
-/// `net.core.wmem_max` and `rmem_max`, the most `SO_SNDBUF` takes.
-const MAX_BUFFER: u32 = 212_992;
-/// `SOCK_MIN_SNDBUF` and `SOCK_MIN_RCVBUF`.
-const MIN_SEND_BUFFER: i32 = 4608;
-const MIN_RECEIVE_BUFFER: i32 = 2304;
 
 /// The `SOL_SOCKET` options of one end that its `setsockopt` keeps, as
 /// Linux's `sk_setsockopt` stores them. `SO_OOBINLINE` acts here, and
@@ -3564,16 +3561,6 @@ impl Default for Options {
         }
     }
 }
-/// A socket buffer size as `SO_SNDBUF` or `SO_RCVBUF` sets it: capped at
-/// `MAX_BUFFER` unless forced, doubled for Linux's bookkeeping, and at least
-/// `least`.
-pub(crate) fn buffer_size(value: i32, forced: bool, least: i32) -> i32 {
-    let value = value.cast_unsigned();
-    let value = if forced { value } else { value.min(MAX_BUFFER) };
-    i32::try_from(value.saturating_mul(2))
-        .unwrap_or(i32::MAX)
-        .max(least)
-}
 /// `setsockopt(fd, level, name, value, len)` on a socket pair, as Linux's
 /// `sk_setsockopt`: a socket pair has only `SOL_SOCKET` options
 /// (EOPNOTSUPP for another level), an `int` value of fewer than 4 bytes is
@@ -3687,6 +3674,7 @@ fn set_option_on(
         SO_RCVTIMEO | SO_SNDTIMEO | SO_RCVTIMEO_NEW | SO_SNDTIMEO_NEW => read_words(c, a[3], 16)?,
         _ => Vec::new(),
     };
+    let limits = &c.files.readiness.buffers;
     let mut options = socket
         .options
         .lock()
@@ -3706,7 +3694,7 @@ fn set_option_on(
         SO_RCVLOWAT => options.receive_low_water = if value < 0 { i32::MAX } else { value.max(1) },
         SO_BSDCOMPAT => {}
         SO_SNDBUF | SO_SNDBUFFORCE => {
-            options.send_buffer = buffer_size(value, name == SO_SNDBUFFORCE, MIN_SEND_BUFFER);
+            options.send_buffer = limits.send(value, name == SO_SNDBUFFORCE);
             socket.pair.send_buffers[socket.side].store(
                 usize::try_from(options.send_buffer).unwrap_or(0),
                 Ordering::SeqCst,
@@ -3716,7 +3704,7 @@ fn set_option_on(
             socket.pair.hub.changed();
         }
         SO_RCVBUF | SO_RCVBUFFORCE => {
-            options.receive_buffer = buffer_size(value, name == SO_RCVBUFFORCE, MIN_RECEIVE_BUFFER);
+            options.receive_buffer = limits.receive(value, name == SO_RCVBUFFORCE);
         }
         SO_LINGER => {
             let seconds = i32::from_le_bytes(raw[4..8].try_into().map_err(|_| Errno::EFAULT)?);
@@ -4183,10 +4171,14 @@ impl Drop for Charge {
 /// and the rest, in whole pages and at most `MAX_SKB_FRAGS` (17) of them,
 /// goes in page fragments.
 fn truesize(len: usize) -> usize {
-    use crate::skb::{SHARED_INFO, SKB};
     let pages = crate::bpf_prog::unix_paged(len);
-    let head = (len - pages).next_multiple_of(64) + SHARED_INFO;
-    SKB + pages + head.next_power_of_two()
+    let head = (len - pages).next_multiple_of(64) + crate::skb::SHARED_INFO;
+    crate::skb::SKB + pages + head.next_power_of_two()
+}
+/// Whether a head can hold a datagram of `len` bytes ([`truesize`]),
+/// `ENOBUFS` if not.
+fn head_fits(len: usize) -> Result<(), Errno> {
+    crate::skb::head_fits(len - crate::bpf_prog::unix_paged(len))
 }
 /// What a stream part of `len` bytes takes of its sender's send buffer, as
 /// x86-64 Linux 7.0 counts the `skb->truesize` `unix_stream_sendmsg`
@@ -6649,11 +6641,7 @@ impl SocketPairEnd {
         // that waits takes the whole send buffer, which a blocking send
         // waits for. Linux looks for room before it looks for the peer,
         // so an unconnected socket with none is EAGAIN, not ENOTCONN.
-        let full = self.sent.now() >= self.send_buffer();
-        NO_ROOM.set(full);
-        if full {
-            return Err(Errno::EAGAIN);
-        }
+        self.room(buf.len())?;
         let to = match (to, self.unix()) {
             (Some(to), _) => Arc::clone(to),
             (None, Some(own)) => own.peer()?,
@@ -6664,7 +6652,10 @@ impl SocketPairEnd {
     /// What a datagram of `len` bytes checks before its data is copied and
     /// where it goes is looked up, as Linux's `unix_dgram_sendmsg`: a socket
     /// that passes credentials is autobound, then the size (`EMSGSIZE`) and
-    /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it).
+    /// this end's shutdown (`EPIPE`, as `sock_alloc_send_pskb` finds it),
+    /// and with room for it that its head is not larger than any
+    /// (`ENOBUFS`); a send that waits for the room finds that in
+    /// [`Self::room`].
     /// A packet socket's send, which `unix_seqpacket_sendmsg` hands to it
     /// once the socket is connected ([`Self::check_packet_send`]), finds the
     /// shutdown in its peer's too ([`Self::ended`]).
@@ -6689,7 +6680,21 @@ impl SocketPairEnd {
         if sides[self.side].write_shutdown || packet && self.ended(&sides) {
             return Err(Errno(32));
         }
+        // Before its memory and where it goes.
+        if self.sent.now() < self.send_buffer() {
+            return head_fits(len);
+        }
         Ok(())
+    }
+    /// Whether the send buffer has room for a datagram or packet of `len`
+    /// bytes, `EAGAIN` without, and then whether a head can hold it.
+    fn room(&self, len: usize) -> Result<(), Errno> {
+        let full = self.sent.now() >= self.send_buffer();
+        NO_ROOM.set(full);
+        if full {
+            return Err(Errno::EAGAIN);
+        }
+        head_fits(len)
     }
     /// Whether the peer's close or its shutdown of reading ended this packet
     /// socket's sending, as `unix_release_sock` and `unix_shutdown` give the
@@ -6712,9 +6717,9 @@ impl SocketPairEnd {
         }
         Ok(())
     }
-    /// Whether the send buffer has room, `EAGAIN` without, once nothing else
-    /// refuses a send ([`before_memory`]).
-    fn check_room(&self) -> Result<(), Errno> {
+    /// Whether the send buffer has room for a send of `len` bytes, `EAGAIN`
+    /// without, once nothing else refuses it ([`before_memory`]).
+    fn check_room(&self, len: usize) -> Result<(), Errno> {
         self.check_datagram_send(0)?;
         if self.pair.kind == SOCK_STREAM {
             if self.unconnected.load(Ordering::SeqCst) {
@@ -6724,10 +6729,10 @@ impl SocketPairEnd {
                 return Err(Errno::EPIPE);
             }
         }
-        let full = self.sent.now() >= self.send_buffer();
-        NO_ROOM.set(full);
-        if !full {
-            return Ok(());
+        // A stream goes in parts, whose heads are small.
+        let result = self.room(if self.pair.messages() { len } else { 0 });
+        if result != Err(Errno::EAGAIN) {
+            return result;
         }
         let mut sides = self.lock_sides();
         let own = &mut sides[self.side];
@@ -6967,11 +6972,7 @@ impl SocketPairEnd {
             if sides[self.side].write_shutdown || self.ended(&sides) {
                 return Err(Errno(32));
             }
-            let full = self.sent.now() >= self.send_buffer();
-            NO_ROOM.set(full);
-            if full {
-                return Err(Errno::EAGAIN);
-            }
+            self.room(buf.len())?;
             // sk_filter: a message it drops is sent as far as the sender
             // knows, and one it trims keeps the bytes it says. It runs
             // outside the lock, after which the peer is checked again, as
