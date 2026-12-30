@@ -14764,7 +14764,8 @@ pub(crate) fn open_with(
     }
     let regular = resolve & OPENAT2_REGULAR != 0;
     let resolve = resolve & !OPENAT2_REGULAR;
-    if resolve == 0
+    // `RESOLVE_CACHED` finds the end of such a path as a walk without it.
+    if resolve & !RESOLVE_CACHED == 0
         && !raw.is_empty()
         && let Some(end) = c.files.gone_end(dir, &raw)?
     {
@@ -15643,7 +15644,9 @@ pub(crate) fn open_how(
         return Err(Errno::EINVAL);
     }
     // `RESOLVE_CACHED` would only look in the dentry cache, so an open that
-    // may change a file never tries; anything else this walk always finds.
+    // may change a file never tries; anything else this walk always finds,
+    // but for a magic link, which only a walk that may wait follows
+    // ([`resolve_scoped`]).
     if resolve & RESOLVE_CACHED != 0 && flags & (O_TRUNC | O_CREAT | O_TMPFILE) != 0 {
         return Err(Errno::EAGAIN);
     }
@@ -15652,12 +15655,12 @@ pub(crate) fn open_how(
     }
     // With `RESOLVE_*` flags its own walk meets each magic link, which they
     // may refuse; without, the path is taken as `openat` takes it.
-    let raw = if resolve & !RESOLVE_CACHED == 0 {
+    let raw = if resolve == 0 {
         open_path_at(c, at, flags, reserve)?
     } else {
         string(c, at)?
     };
-    Ok((flags, resolve & !RESOLVE_CACHED | regular, raw))
+    Ok((flags, resolve | regular, raw))
 }
 /// What a walk starts from, read once.
 #[derive(Clone)]
@@ -15881,6 +15884,10 @@ impl WalkedMount {
 /// - `RESOLVE_BENEATH` stays in `dir`: an absolute path or link, `..` out
 ///   of it and a magic link are `EXDEV`. `RESOLVE_IN_ROOT` takes `dir` as
 ///   the root, where those stay, but for a magic link (`EXDEV`).
+/// - `RESOLVE_CACHED` follows no magic link (`EAGAIN`), as Linux's walk
+///   would wait there: told after a walk that follows no link, or one link
+///   too many, refuses it, and before who may follow it is asked. Every
+///   other name it finds as if it were cached.
 ///
 /// The last name is followed as `open` follows it (not with `O_NOFOLLOW`
 /// or `O_CREAT | O_EXCL`); a magic link there is left for the open to take
@@ -15920,16 +15927,28 @@ fn resolve_scoped(
     // before may have entered another.
     crate::proc_mounts::restore(None);
     // One value for the whole walk: other threads may change what `dir` is.
-    let from = c.files.walk_from(dir)?;
+    // An absolute path asks nothing of `dir`, which need not be a directory
+    // or open at all then, but for a scoped walk, which starts in it.
+    let from = if raw.first() == Some(&b'/') && !scoped {
+        None
+    } else {
+        Some(c.files.walk_from(dir)?)
+    };
     let own_root = c.files.root();
-    let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
-    let start = c.files.reached_by(c.files.kept_in(&own_root, start));
-    let mut start = start.normalized()?.into_shown();
+    let mut start = match &from {
+        Some(from) => {
+            let start = (c.files).joined_from(&own_root, Some(from.clone()), b".".to_vec())?;
+            let start = c.files.reached_by(c.files.kept_in(&own_root, start));
+            start.normalized()?.into_shown()
+        }
+        None => own_root.clone(),
+    };
     // In a mounted proc file system it is the one that the directory is in,
     // whatever is mounted over its place now.
     let own = match &from {
-        WalkFrom::Cwd(cwd) => cwd.on.and_then(|on| InProc::of_cwd(c.files, &cwd.path, on)),
-        WalkFrom::Descriptor(d) => InProc::of(c.files, d),
+        Some(WalkFrom::Cwd(cwd)) => cwd.on.and_then(|on| InProc::of_cwd(c.files, &cwd.path, on)),
+        Some(WalkFrom::Descriptor(d)) => InProc::of(c.files, d),
+        None => None,
     };
     let mut view = own.map(|(file, view)| {
         start = file;
@@ -15939,23 +15958,18 @@ fn resolve_scoped(
     // directory's own path: it is on that while it is below the mount's root.
     let mut bound = match &from {
         _ if view.is_some() => None,
-        WalkFrom::Descriptor(d) => InProc::bound(c.files, d),
-        WalkFrom::Cwd(cwd) => (cwd.on).and_then(|on| InProc::bound_cwd(c.files, &cwd.path, on)),
+        Some(WalkFrom::Descriptor(d)) => InProc::bound(c.files, d),
+        Some(WalkFrom::Cwd(cwd)) => {
+            (cwd.on).and_then(|on| InProc::bound_cwd(c.files, &cwd.path, on))
+        }
+        None => None,
     };
-    if raw.first() == Some(&b'/') && !scoped {
-        view = None;
-        bound = None;
-    }
     InProc::see(&view);
     // In a mounted proc file system `leave` tells, and an absolute path starts
     // at the root as it is.
-    let on = if resolve & RESOLVE_NO_XDEV != 0
-        && view.is_none()
-        && (scoped || raw.first() != Some(&b'/'))
-    {
-        WalkedMount::of(c, &from)
-    } else {
-        None
+    let on = match &from {
+        Some(from) if resolve & RESOLVE_NO_XDEV != 0 && view.is_none() => WalkedMount::of(c, from),
+        _ => None,
     };
     let mut root = split(if scoped { &start } else { &own_root });
     // Where a scoped walk starts again.
@@ -15978,6 +15992,7 @@ fn resolve_scoped(
         .map(<[u8]>::to_vec)
         .collect();
     let mut links = 0;
+    let cached = resolve & RESOLVE_CACHED != 0;
     // Has the walk leave the mount at its `file`, which `RESOLVE_NO_XDEV`
     // refuses: the names it goes on from, and those of a scoped walk's root. Where
     // nothing tells the place, they are those of the files' own paths.
@@ -16156,6 +16171,16 @@ fn resolve_scoped(
             if resolve & RESOLVE_NO_SYMLINKS != 0 || follows_none(c, &candidate, &view) {
                 return Err(Errno(40)); // ELOOP
             }
+            // Where it leads is found only by a walk that may wait, which
+            // `RESOLVE_CACHED` does not become (`ECHILD` of `get_link`). One
+            // link too many is counted before that.
+            if resolve & RESOLVE_CACHED != 0 {
+                return Err(if links >= 40 {
+                    Errno(40)
+                } else {
+                    Errno::EAGAIN
+                });
+            }
             // Who may not follow it is told so before the jump is refused.
             may_follow_task_link(c, &file)?;
             let linked = linked?;
@@ -16202,6 +16227,21 @@ fn resolve_scoped(
                 continue;
             }
             found = None;
+        }
+        // A namespace's link is a magic link too: a walk that does not wait
+        // says so before who may follow it is asked.
+        if cached
+            && made
+            && task_path(c, &file)
+                .is_some_and(|path| matches!(path.entry, crate::proc::TaskEntry::Namespace(_)))
+        {
+            if resolve & RESOLVE_NO_SYMLINKS != 0
+                || links >= 40
+                || follows_none(c, &candidate, &view)
+            {
+                return Err(Errno(40)); // ELOOP
+            }
+            return Err(Errno::EAGAIN);
         }
         let Some(link) = LinkPath::of(c, &candidate)? else {
             continue;

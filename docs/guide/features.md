@@ -607,8 +607,11 @@ kernel.
   `RESOLVE_IN_ROOT` takes the directory as the root, where those stay but
   a magic link (`EXDEV`). With both scoping flags the call is `EINVAL`.
   `RESOLVE_CACHED` gives `EAGAIN` with `O_CREAT`, `O_TRUNC` or `O_TMPFILE`,
-  and otherwise always finds the file, as if every name were cached
-  ([one path differs](limitations.md)).
+  and at a magic link it would follow, where Linux's walk would always wait
+  (after one link too many is refused, and before `RESOLVE_NO_MAGICLINKS`
+  refuses it or who may follow it is asked). Otherwise it always finds the
+  file, as if every name were cached
+  ([limitations](limitations.md)).
 
 - `O_TMPFILE` makes a regular file with no name in a directory of the
   in-memory file system (`/tmp` and every directory not mounted from the
