@@ -83,7 +83,10 @@ fn ended(c: &Context<'_>, receipt: &crate::inbox::WakeReceipt) -> Ended {
         Ended::Other(Errno(4))
     } else if receipt.control {
         Ended::Interrupted
-    } else if crate::signals::next_pending(c.process, true).is_some() || c.inbox.notified() {
+    } else if crate::signals::next_pending(c.process, true).is_some()
+        || c.inbox.notified()
+        || c.inbox.tif().trap()
+    {
         Ended::Signal
     } else {
         Ended::Other(Errno(4))
@@ -96,6 +99,7 @@ pub(crate) fn task_sigpending(c: &Context<'_>) -> bool {
     c.group.status().is_some()
         || out_of_memory(c)
         || crate::signals::next_pending(c.process, true).is_some()
+        || c.inbox.tif().trap()
         || (!c.inbox.owns_wake(c.cancellation) && c.cancellation.load(Ordering::SeqCst))
 }
 
@@ -442,6 +446,37 @@ mod events_tests {
         let mut b = [0; 8];
         c.read(&mut b)?;
         Ok(u64::from_le_bytes(b))
+    }
+    /// An interrupt its tracer asked of a thread counts as a signal pending
+    /// for its wait, and a wait that only it ended is one a signal ended:
+    /// the call looks at its file once more, as after any signal.
+    #[test]
+    fn a_wait_a_kept_interrupt_ended_is_ended_as_by_a_signal() {
+        let host = Arc::new(paludarium_host::testing::RecordingHost::new());
+        let mut kernel = crate::Kernel::new(host);
+        let mut thread = crate::Thread::new(1, Default::default());
+        let mem = paludarium_mmu::AddressSpace::new();
+        kernel.group.register(1, Arc::clone(&kernel.inbox));
+        let c = Context {
+            number: u64::MAX,
+            tid: 1,
+            host: &*kernel.host,
+            shared_host: &kernel.host,
+            files: &mut kernel.files,
+            process: &mut thread.state,
+            cpu: &mut thread.cpu,
+            mem: &mem,
+            cancellation: &kernel.cancellation,
+            inbox: &kernel.inbox,
+            group: &kernel.group,
+            processes: &kernel.processes,
+        };
+        let receipt = crate::inbox::WakeReceipt::default();
+        assert_eq!(ended(&c, &receipt), Ended::Other(Errno(4)));
+        assert!(!task_sigpending(&c));
+        kernel.inbox.tif().set_trap(true);
+        assert!(task_sigpending(&c));
+        assert_eq!(ended(&c, &receipt), Ended::Signal);
     }
     #[test]
     fn events_event_initial() {
