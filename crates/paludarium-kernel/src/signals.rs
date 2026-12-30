@@ -995,30 +995,70 @@ pub(crate) fn install(
 /// unless the frame says to restore it strictly (`force_valid_ss`); then the
 /// context is restored and the return to it faults, as Linux's `iret` does,
 /// which `Ok(Some(fault))` gives; so does a cs that is no code segment.
+///
+/// A frame that was read gives the thread its mask also where the rest
+/// cannot be restored (`Err`), as Linux takes the mask first: the SIGSEGV
+/// that follows ([`forces_bad_frame`]) finds the signals that mask lets
+/// through. A floating-point state that cannot be read leaves the frame's
+/// registers restored, unless the return to them would fault on its cs or
+/// ss. A call that fails gives 0, as the frame of
+/// SIGSEGV's handler then shows.
 pub(crate) fn restore(
     process: &mut ThreadState,
     cpu: &mut CpuState,
     mem: &AddressSpace,
 ) -> Result<Option<SegmentFault>, ()> {
     // The restorer was reached through ret, so RSP points immediately after pretcode.
-    let base = cpu.gpr[reg::RSP].checked_sub(8).ok_or(())?;
-    let saved = process.frames.last().cloned();
     let mut b = [0u8; 312];
-    mem.read(GuestAddr(base), &mut b).map_err(|_| ())?;
+    let read = cpu.gpr[reg::RSP]
+        .checked_sub(8)
+        .is_some_and(|base| mem.read(GuestAddr(base), &mut b).is_ok());
+    if !read {
+        cpu.gpr[reg::RAX] = 0;
+        return Err(());
+    }
+    let restored = restore_read(process, cpu, mem, &b);
+    if restored.is_err() {
+        process.signal_mask = get(&b, MASK) & !unblockable();
+        cpu.gpr[reg::RAX] = 0;
+    }
+    restored
+}
+/// Whether the SIGSEGV of a signal frame that could not be restored is
+/// forced on the thread as Linux's `force_sig` does it: from the kernel
+/// (`SI_KERNEL`), ahead of the signals that wait, and fatal where the
+/// thread blocks or ignores it ([`crate::rseq::forced_sigsegv`]). Not where
+/// a SIGSEGV waits for the thread already: Linux lets that one take the
+/// forced one in, in its own turn among the others, and here the process
+/// ends at once.
+pub(crate) fn forces_bad_frame(process: &ThreadState) -> bool {
+    !process
+        .pending
+        .iter()
+        .any(|s| s.number == paludarium_types::signal::SIGSEGV && s.target == PendingTarget::Thread)
+}
+/// [`restore`], of the frame `b`.
+fn restore_read(
+    process: &mut ThreadState,
+    cpu: &mut CpuState,
+    mem: &AddressSpace,
+    b: &[u8; 312],
+) -> Result<Option<SegmentFault>, ()> {
+    let saved = process.frames.last().cloned();
     let mut restored = saved
         .as_ref()
         .map_or_else(|| cpu.clone(), |s| s.cpu.clone());
     for (slot, reg) in REGS.iter().enumerate() {
-        restored.gpr[*reg] = get(&b, SC + slot * 8);
+        restored.gpr[*reg] = get(b, SC + slot * 8);
     }
-    restored.rip = GuestAddr(get(&b, SC + 128));
+    restored.rip = GuestAddr(get(b, SC + 128));
     if restored.rip.0 >= USER_ADDRESS_LIMIT || restored.gpr[reg::RSP] >= USER_ADDRESS_LIMIT {
         return Err(());
     }
-    let selectors = get(&b, SC + 144);
+    let selectors = get(b, SC + 144);
     let cs = selectors as u16 | 3;
     let mut ss = (selectors >> 48) as u16 | 3;
-    if get(&b, UC) & UC_STRICT_RESTORE_SS == 0 {
+    if get(b, UC) & UC_STRICT_RESTORE_SS == 0 {
         ss = valid_stack(ss, mem);
     }
     // `iret` checks CS before SS.
@@ -1040,19 +1080,33 @@ pub(crate) fn restore(
     // `FIX_EFLAGS`: what popf may change, and RF, which an execute
     // breakpoint's frame keeps so that the instruction runs once.
     let fixed = flag::USER_WRITABLE | flag::RF;
-    restored.rflags = (cpu.rflags & !fixed) | (get(&b, SC + 136) & fixed) | flag::RESERVED1;
+    restored.rflags = (cpu.rflags & !fixed) | (get(b, SC + 136) & fixed) | flag::RESERVED1;
     // FS/GS bases are thread state, not members of Linux sigcontext.
     restored.fs_base = cpu.fs_base;
     restored.gs_base = cpu.gs_base;
-    let fp = get(&b, SC + 184);
+    let fp = get(b, SC + 184);
     if fp != 0 {
-        if fp & 15 != 0 {
-            return Err(());
-        }
         let mut f = [0u8; 512];
-        mem.read(GuestAddr(fp), &mut f).map_err(|_| ())?;
-        let written = f[..FX_WRITTEN].try_into().map_err(|_| ())?;
-        if !restored.restore_fx_image(written) {
+        let read = fp & 15 == 0
+            && mem.read(GuestAddr(fp), &mut f).is_ok()
+            && f[..FX_WRITTEN]
+                .try_into()
+                .is_ok_and(|written| restored.restore_fx_image(written));
+        if !read {
+            // A frame whose return would fault on its cs or ss as well is
+            // left alone, like any other that cannot be restored.
+            if fault.is_some() {
+                return Err(());
+            }
+            // The registers of the frame are the thread's by now: the
+            // handler of the SIGSEGV that follows returns to them. The
+            // floating-point state stays the thread's own.
+            restored.repeat_continuation = None;
+            restored.x87 = cpu.x87;
+            restored.mxcsr = cpu.mxcsr;
+            restored.xmm = cpu.xmm;
+            process.frames.pop();
+            *cpu = restored;
             return Err(());
         }
     }
@@ -1066,9 +1120,9 @@ pub(crate) fn restore(
         restored.repeat_continuation = None
     }
     let alt = AltStack {
-        sp: get(&b, UC + 16),
-        flags: get(&b, UC + 24) as u32 & !1,
-        size: get(&b, UC + 32),
+        sp: get(b, UC + 16),
+        flags: get(b, UC + 24) as u32 & !1,
+        size: get(b, UC + 32),
     };
     if alt.flags & !(SS_DISABLE | (1 << 31)) != 0
         || alt
@@ -1078,7 +1132,7 @@ pub(crate) fn restore(
     {
         return Err(());
     }
-    process.signal_mask = get(&b, MASK) & !unblockable();
+    process.signal_mask = get(b, MASK) & !unblockable();
     process.alt_stack = alt;
     process.frames.pop();
     *cpu = restored;

@@ -1635,7 +1635,15 @@ still follow 7.0 and are moving to master
   segment (`__USER32_CS`, or any code segment `modify_ldt` writes, which
   Linux never makes 64-bit) is `SIGILL` at the transfer, where Linux runs
   32-bit code there, and an `rt_sigreturn` frame whose `cs` is one is a bad
-  frame. A far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
+  frame. So is a frame whose stack pointer or instruction pointer is above
+  user space, which Linux restores: for an instruction pointer that is no
+  canonical address it takes the signals that wait and lets the return
+  itself fault. Where a `SIGSEGV` waits for the thread already as a frame
+  cannot be restored, the process ends at once; on Linux the one that waits
+  takes the forced one in and goes in its own turn among the others, so
+  that a `SIGILL` or `SIGFPE` that waits, or a handler, may come first.
+  After a floating-point state that could not be read, the thread keeps the
+  state it had, which was not compared with Linux. A far `jmp` or `call` with REX.W takes an `m16:64` pointer, as
   Intel's CPUs do, where AMD's read `m16:32`. `set_thread_area` is not implemented,
   so the GDT's thread-local entries stay empty, and the limit of the CPU
   number segment is 0. A `mov` or `pop` to `%ss` does not hold off the
@@ -1906,7 +1914,9 @@ still follow 7.0 and are moving to master
   but a request that starts later (once its file is ready, after a drain or an
   earlier request of its link, or as deferred task work) stops the thread in a
   later call, or between two calls. A thread that would answer it itself waits for good, no other
-  request of the thread runs meanwhile, and no cancellation finds it. With
+  request of the thread runs meanwhile, and no cancellation finds it. Another
+  thread that submits to the same ring waits as well, so a listener must not
+  answer through that ring. With
   `IORING_SETUP_DEFER_TASKRUN`, the count for
   task work that a wake-up (a file becoming ready) puts on the ring's list
   comes at once; the test runners' kernel, as Linux master, gives it after
