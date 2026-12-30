@@ -2620,21 +2620,34 @@ thread_local! {
     pub(crate) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Makes room for `more` in `keys`: `ENOMEM` where the host has none.
-fn make_room(keys: &mut Vec<Watched>, more: usize) -> Result<(), Errno> {
+/// Makes room for `more` in `list`: `ENOMEM` where the host has none.
+fn make_room<T>(list: &mut Vec<T>, more: usize) -> Result<(), Errno> {
+    let more = room_asked(list, list.capacity(), more);
+    list.try_reserve(more).map_err(|_| Errno::ENOMEM)
+}
+
+/// [`make_room`] for a list that never holds more than `most`: it grows to
+/// twice its room where that is enough, and never past `most`.
+fn make_room_within<T>(list: &mut Vec<T>, more: usize, most: usize) -> Result<(), Errno> {
+    let grown = most.min((2 * list.capacity()).max(list.len() + more));
+    let more = room_asked(list, list.capacity(), grown.saturating_sub(list.len()));
+    list.try_reserve_exact(more).map_err(|_| Errno::ENOMEM)
+}
+
+/// `more`, which is asked of the host for `list`; in a test more than any
+/// host has once [`ROOM_WATCHED`] is used up, so that the same line fails.
+fn room_asked<T>(list: &[T], capacity: usize, more: usize) -> usize {
     #[cfg(test)]
-    let more = {
-        let new = (keys.len() + more).saturating_sub(keys.capacity());
+    {
+        let new = (list.len() + more).saturating_sub(capacity);
         match ROOM_WATCHED.get().checked_sub(new) {
-            Some(left) => {
-                ROOM_WATCHED.set(left);
-                more
-            }
-            // More than any host has, so that the same line fails.
-            None => usize::MAX,
+            Some(left) => ROOM_WATCHED.set(left),
+            None => return usize::MAX,
         }
-    };
-    keys.try_reserve(more).map_err(|_| Errno::ENOMEM)
+    }
+    #[cfg(not(test))]
+    let _ = (list, capacity);
+    more
 }
 
 /// An entry of a `poll`'s array, and what the last look found of it.
@@ -2645,13 +2658,28 @@ struct PollFd {
     revents: std::cell::Cell<u16>,
 }
 
+impl PollFd {
+    fn read(c: &Context<'_>, at: GuestAddr) -> Result<Self, Errno> {
+        let word = c.mem.read_u64(at).map_err(|_| Errno::EFAULT)?;
+        Ok(Self {
+            fd: word as i32,
+            events: (word >> 32) as u16,
+            ..Self::default()
+        })
+    }
+}
+
 /// The entries a `poll` keeps room for without asking the host.
 const FEW_ENTRIES: usize = 8;
+/// How many more it then makes room for at a time.
+const ENTRIES_AT_ONCE: usize = 512;
 
 /// Waits for the `nfds` entries of the array at `fds`. They are read once, so
 /// what another thread writes there meanwhile changes nothing (`do_sys_poll`).
 /// What each has is written as the call ends, as Linux does, and at the first
 /// look too. No look between writes, as another call may use the array by then.
+/// Room for a part of them is asked for only once those before it are read: an
+/// array that cannot be read from its start is `EFAULT`, whatever room there is.
 fn poll_array(
     c: &mut Context<'_>,
     fds: u64,
@@ -2660,19 +2688,24 @@ fn poll_array(
 ) -> Result<u64, Errno> {
     let count = nfds as usize;
     let (mut few, mut many) = (<[PollFd; FEW_ENTRIES]>::default(), Vec::new());
-    let entries = if count <= FEW_ENTRIES {
-        &mut few[..count]
-    } else {
-        many.try_reserve_exact(count).map_err(|_| Errno::ENOMEM)?;
-        many.resize(count, PollFd::default());
-        &mut many[..]
-    };
     let entry_at = |n: usize| GuestAddr(fds.wrapping_add(n as u64 * 8));
-    for (n, entry) in entries.iter_mut().enumerate() {
-        let word = c.mem.read_u64(entry_at(n)).map_err(|_| Errno::EFAULT)?;
-        (entry.fd, entry.events) = (word as i32, (word >> 32) as u16);
+    for (n, entry) in few.iter_mut().enumerate().take(count) {
+        *entry = PollFd::read(c, entry_at(n))?;
     }
-    let entries = &*entries;
+    let entries = if count <= FEW_ENTRIES {
+        &few[..count]
+    } else {
+        make_room_within(&mut many, FEW_ENTRIES, count)?;
+        many.extend(few);
+        while many.len() < count {
+            let more = (count - many.len()).min(ENTRIES_AT_ONCE);
+            make_room_within(&mut many, more, count)?;
+            for n in many.len()..many.len() + more {
+                many.push(PollFd::read(c, entry_at(n))?);
+            }
+        }
+        &many[..]
+    };
     wait_ready(
         c,
         deadline,
