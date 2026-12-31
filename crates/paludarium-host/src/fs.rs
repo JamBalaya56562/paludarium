@@ -646,6 +646,12 @@ pub trait FileHandle: Send + Sync {
     fn mount_writer(&self) -> Option<Result<Box<dyn std::any::Any + Send + Sync>, Errno>> {
         None
     }
+    /// The mount the description is on with what the kernel keeps of where the
+    /// file is, by the name it was opened by. None where it has no such pair to
+    /// give: it knows no mount, or is no file of one.
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        None
+    }
     /// What `fstatfs` reports of that mount, wherever it is: the statistics
     /// of its file system, if the mount knows them, and its `f_flags`. None
     /// if it does not know its mount.

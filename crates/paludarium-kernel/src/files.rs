@@ -13153,6 +13153,9 @@ impl FileHandle for LinkPath {
     fn mount_superblock(&self) -> Option<usize> {
         self.itself.as_ref()?.mount_superblock()
     }
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.itself.as_ref()?.mount_place()
+    }
     fn mount_flags(&self) -> Option<u32> {
         self.itself.as_ref()?.mount_flags()
     }
@@ -13343,6 +13346,12 @@ impl FileHandle for PathOnly {
     fn mount_superblock(&self) -> Option<usize> {
         match &self.file {
             Shown::File(file) => file.mount_superblock(),
+            Shown::Node(..) => None,
+        }
+    }
+    fn mount_place(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        match &self.file {
+            Shown::File(file) => file.mount_place(),
             Shown::Node(..) => None,
         }
     }
