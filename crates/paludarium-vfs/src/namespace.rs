@@ -1788,19 +1788,18 @@ impl MountTable {
             hook(changes, false);
         }
     }
-    /// Gives each mount's identity the flags the mount has ([`HeldMount`]).
-    fn flags_kept(entries: &[Entry]) {
-        for e in entries {
-            e.token.flags.store(e.flags, Ordering::SeqCst);
-        }
-    }
-    fn snapshot(&self) -> Arc<Vec<Entry>> {
-        Arc::clone(&self.entries.read().unwrap_or_else(PoisonError::into_inner))
-    }
-    fn update<T>(&self, f: impl FnOnce(&mut Vec<Entry>) -> Result<T, Errno>) -> Result<T, Errno> {
-        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
-        let mut entries = (**guard).clone();
-        let out = f(&mut entries)?;
+    /// Notes what the mounts `entries` say of the calls on the table: which
+    /// of them go straight through ([`NamespacedFs::fast_for`]), and what
+    /// the kernel asks of the files it generates. Each change of the table
+    /// does ([`Self::update`]).
+    ///
+    /// A table does not start with what its own mounts say. The first has
+    /// `devices_only` unset though it holds boot mounts alone, and a copy
+    /// takes what the table it copies has noted ([`Self::copy`]), also of
+    /// the mounts it leaves behind: a path into a detached tree left behind
+    /// is walked here, where the lower filesystem would answer otherwise.
+    /// Both are so until the table's first change.
+    fn shortcuts_kept(&self, entries: &[Entry]) {
         // The lower filesystem follows every link, so a mount that follows
         // none has each call walk here.
         let follows = entries
@@ -1835,6 +1834,21 @@ impl MountTable {
                     .all(|e| !e.hidden && generated_place(&e.point) && e.point != b"/"),
             Ordering::SeqCst,
         );
+    }
+    /// Gives each mount's identity the flags the mount has ([`HeldMount`]).
+    fn flags_kept(entries: &[Entry]) {
+        for e in entries {
+            e.token.flags.store(e.flags, Ordering::SeqCst);
+        }
+    }
+    fn snapshot(&self) -> Arc<Vec<Entry>> {
+        Arc::clone(&self.entries.read().unwrap_or_else(PoisonError::into_inner))
+    }
+    fn update<T>(&self, f: impl FnOnce(&mut Vec<Entry>) -> Result<T, Errno>) -> Result<T, Errno> {
+        let mut guard = self.entries.write().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = (**guard).clone();
+        let out = f(&mut entries)?;
+        self.shortcuts_kept(&entries);
         Self::flags_kept(&entries);
         *guard = Arc::new(entries);
         self.numbers.spellings.changed();
