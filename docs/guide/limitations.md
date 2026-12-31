@@ -2454,10 +2454,7 @@ still follow 7.0 and are moving to master
   directory in a proc file system that `mount` made on `/proc`. Made at
   another place, such a mount shows there, but not by way of `self` or
   `thread-self` for a file of the caller's, nor once `pivot_root` or a move
-  makes the place `/proc`. A context `fspick` gives cannot reconfigure
-  (`EINVAL`) once
-  the mount it was picked at is unmounted, though its superblock is mounted
-  elsewhere, where Linux's holds the superblock itself (in progress). Not
+  makes the place `/proc`. Not
   supported either is an idmapped mount (`mount_setattr`'s and `open_tree_attr`'s
   `MOUNT_ATTR_IDMAP`, after the checks of its user namespace's descriptor).
   The extended attributes of what a `cwd`, `root` or `map_files` link of `/proc`
@@ -2511,9 +2508,7 @@ still follow 7.0 and are moving to master
   proc file system, and sysfs and the kernel's own devtmpfs again, as `mount` does,
   and logs no message but those of its parameters and of a
   reconfiguration; one of a superblock from start-up
-  takes only the common flags (`ro`, `sync`, ...). A context keeps its
-  superblock by its mount, so once that mount is gone its reconfiguration is
-  `EINVAL`, where Linux's keeps the superblock. A detached tree from
+  takes only the common flags (`ro`, `sync`, ...). A detached tree from
   `open_tree` belongs to the table of the mount namespace it was made in,
   where Linux gives it an anonymous namespace of its own: after an
   `unshare(CLONE_NEWNS)` its descriptor no longer reaches it, and only a

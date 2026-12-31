@@ -196,6 +196,27 @@ impl Numbers {
     }
 }
 
+/// A superblock, kept whatever becomes of its mounts, as a file system
+/// context keeps the one it was picked at: its flags, a tmpfs's files and
+/// settings, and what [`Target`] tells of it ([`NamespacedFs::held`]).
+/// [`NamespacedFs::reconfigure_held`] changes it with no mount of it.
+#[derive(Clone)]
+pub struct SuperHeld {
+    state: Arc<SuperState>,
+    memory: Option<Arc<Superblock>>,
+    /// Its file system's type.
+    pub kind: &'static str,
+    /// The user namespace that owns it; none for the first.
+    pub owner: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// What the kernel keeps with a file system it makes the files of.
+    pub kept: Option<Kept>,
+}
+impl std::fmt::Debug for SuperHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SuperHeld({} {:p})", self.kind, Arc::as_ptr(&self.state))
+    }
+}
+
 /// What every mount of a superblock shares, and every file open on one:
 /// whether it is read-only (`SB_RDONLY`), and how many files are open for
 /// writing on its mounts, which a remount read-only refuses
@@ -1304,8 +1325,8 @@ pub type ReleaseHook = Arc<dyn Fn(u64) + Send + Sync>;
 /// What a machine's tables tell of a tmpfs superblock or a
 /// [`GeneratedSuper`] as it goes, as
 /// Linux's `generic_shutdown_super` calls `fsnotify_sb_delete`: its
-/// device, once its last mount is freed ([`ReleaseHook`]), before the
-/// device is free for another. A hook point for inotify's `IN_UNMOUNT`. It
+/// device, once its last mount is freed ([`ReleaseHook`]) and nothing else
+/// keeps it ([`SuperHeld`]), before the device is free for another. A hook point for inotify's `IN_UNMOUNT`. It
 /// may run while a table is being changed, so it must not use one.
 pub type SuperblockHook = Arc<dyn Fn(u64) + Send + Sync>;
 
@@ -3218,6 +3239,28 @@ impl NamespacedFs {
         let e = Self::by_id(&entries, id).filter(|e| !e.hidden)?;
         Some(self.target_entry(&entries, e, true))
     }
+    /// The superblock of the mount numbered `id`, to keep
+    /// ([`Self::target_of`]'s mount).
+    #[must_use]
+    pub fn held(&self, id: u64) -> Option<SuperHeld> {
+        let table = self.holder(id)?;
+        let entries = table.snapshot();
+        let e = Self::by_id(&entries, id).filter(|e| !e.hidden)?;
+        Some(SuperHeld {
+            state: Arc::clone(&e.token.state),
+            memory: e.memory().cloned(),
+            kind: match &e.backing {
+                Backing::Boot { kind, .. } | Backing::Lower { kind, .. } => kind,
+                Backing::Memory(sb) => sb.kind,
+                Backing::Generated(fs) => fs.0.kind,
+            },
+            owner: e.memory().and_then(|sb| sb.owner.clone()),
+            kept: match &e.backing {
+                Backing::Generated(fs) => fs.0.kept.clone(),
+                _ => None,
+            },
+        })
+    }
     /// [`Self::target_of`] in this namespace alone, for a mount attached to
     /// it (`check_mnt`): none for another's, or for a detached one.
     #[must_use]
@@ -5020,37 +5063,7 @@ impl NamespacedFs {
                 .ok_or(Errno::EINVAL)?;
             let state = Arc::clone(&e.token.state);
             let _changing = lock(&state.changing);
-            let was = state.read_only.load(Ordering::SeqCst);
-            let read_only = read_only.unwrap_or(was);
-            if read_only
-                && !was
-                && (state.writers.load(Ordering::SeqCst) != 0
-                    || e.memory().is_some_and(|sb| sb.fs.removed_in_use()))
-            {
-                return Err(EBUSY);
-            }
-            match e.memory() {
-                Some(sb) => {
-                    let stats = sb.fs.statfs(b"/")?;
-                    let used = stats.blocks.saturating_sub(stats.blocks_free);
-                    let files = stats.files.saturating_sub(stats.files_free);
-                    let mut settings = lock(&sb.settings);
-                    if let Some(new) = configure(Some((&settings, used, files)))? {
-                        sb.usage.set_limits(new.blocks, new.inodes);
-                        sb.usage.set_huge(Huge::shown_in(&new.super_options));
-                        *settings = new;
-                    }
-                }
-                None => {
-                    configure(None)?;
-                }
-            }
-            state.read_only.store(read_only, Ordering::SeqCst);
-            if let Some(common) = common {
-                let new = common(state.common.load(Ordering::SeqCst));
-                state.common.store(new.flags, Ordering::SeqCst);
-                *lock(&state.shown) = new.shown;
-            }
+            Self::reconfigure_super(&state, e.memory(), read_only, common, configure)?;
             if let Some(flags) = flags {
                 e.set_flags(flags & mount_flags::SETTABLE);
             }
@@ -5058,6 +5071,65 @@ impl NamespacedFs {
         })?;
         if flags.is_some() {
             self.mount_changed(id);
+        }
+        Ok(())
+    }
+    /// [`Self::reconfigure`] of the superblock `held` alone, mounted or not.
+    pub fn reconfigure_held(
+        &self,
+        held: &SuperHeld,
+        read_only: Option<bool>,
+        common: Option<&dyn Fn(u64) -> CommonFlags>,
+        configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
+    ) -> Result<(), Errno> {
+        let _changing = lock(&held.state.changing);
+        Self::reconfigure_super(
+            &held.state,
+            held.memory.as_ref(),
+            read_only,
+            common,
+            configure,
+        )
+    }
+    /// What [`Self::reconfigure`] does to a superblock: `state`, and a
+    /// tmpfs's own in `memory`. The caller holds `state.changing`.
+    fn reconfigure_super(
+        state: &SuperState,
+        memory: Option<&Arc<Superblock>>,
+        read_only: Option<bool>,
+        common: Option<&dyn Fn(u64) -> CommonFlags>,
+        configure: &mut dyn FnMut(InUse<'_>) -> Result<Option<Settings>, Errno>,
+    ) -> Result<(), Errno> {
+        let was = state.read_only.load(Ordering::SeqCst);
+        let read_only = read_only.unwrap_or(was);
+        if read_only
+            && !was
+            && (state.writers.load(Ordering::SeqCst) != 0
+                || memory.is_some_and(|sb| sb.fs.removed_in_use()))
+        {
+            return Err(EBUSY);
+        }
+        match memory {
+            Some(sb) => {
+                let stats = sb.fs.statfs(b"/")?;
+                let used = stats.blocks.saturating_sub(stats.blocks_free);
+                let files = stats.files.saturating_sub(stats.files_free);
+                let mut settings = lock(&sb.settings);
+                if let Some(new) = configure(Some((&settings, used, files)))? {
+                    sb.usage.set_limits(new.blocks, new.inodes);
+                    sb.usage.set_huge(Huge::shown_in(&new.super_options));
+                    *settings = new;
+                }
+            }
+            None => {
+                configure(None)?;
+            }
+        }
+        state.read_only.store(read_only, Ordering::SeqCst);
+        if let Some(common) = common {
+            let new = common(state.common.load(Ordering::SeqCst));
+            state.common.store(new.flags, Ordering::SeqCst);
+            *lock(&state.shown) = new.shown;
         }
         Ok(())
     }
